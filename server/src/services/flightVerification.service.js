@@ -148,7 +148,7 @@ export function demoVerifier({ airline, flightNumber, travelDate, today, passeng
     add(
       'document_flight_number',
       false,
-      `We couldn’t read the flight number on your document with confidence - marks or blur make it read in more than one way. ${clearer}`,
+      `We couldn’t read the flight number on your document with confidence - marks, blur or the angle of the photo make it hard to read. ${clearer}`,
     );
   } else if (facts.flightNumbers.length) {
     add(

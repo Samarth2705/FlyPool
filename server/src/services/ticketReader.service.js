@@ -253,9 +253,14 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
       if (performance.now() + quickMs * 1.3 + MIN_FULL_PASS_MS > deadline) break;
       const turned = await sharp(grey).rotate(angle).png().toBuffer();
       const t0 = performance.now();
-      const q = await ocr(await prepare(QUICK_OCR_WIDTH, turned), trace, `ocrTurn${angle}`);
+      // the text at the same size as in the quick pass (a wide image turned on
+      // its side, scaled to the quick width, would be ~6x the pixels to read)
+      const quickWidth = angle === 180 ? QUICK_OCR_WIDTH : Math.min(OCR_WIDTH, Math.round((QUICK_OCR_WIDTH * height) / width));
+      const q = await ocr(await prepare(quickWidth, turned), trace, `ocrTurn${angle}`);
       quickMs = performance.now() - t0;
       if (q.confidence >= Math.max(quick.confidence + 15, MIN_QUICK_CONFIDENCE)) [quick, turn, base] = [q, angle, turned];
+      // this way up reads clearly: no need to try the others
+      if (turn && quick.confidence >= CLEAR_QUICK_CONFIDENCE) break;
     }
     if (turn) trace.turned = turn;
   }
@@ -272,13 +277,17 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
   const passes = [];
   let lastPassMs = 0;
   const run = async (stage, png, options) => {
+    const image = await png;
     stillWanted();
+    // Only OCR is timed and compared: the image is ready by now, so counting
+    // its preparation would skip passes that had time to run (seen in
+    // Production)
     if (passes.length && performance.now() + lastPassMs * 1.3 > deadline) {
       trace.skipped = (trace.skipped ? `${trace.skipped},` : '') + stage;
       return;
     }
     const t0 = performance.now();
-    const result = await ocr(await png, trace, stage, options);
+    const result = await ocr(image, trace, stage, options);
     lastPassMs = performance.now() - t0;
     passes.push({ variant: stage, ...result });
   };
@@ -287,6 +296,7 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
   await run('ocrFull', prepare(OCR_WIDTH));
   if (fields && !done()) {
     // 2. Coloured pen ink removed, straightened, local contrast, sharpened
+    let prepStarted = performance.now();
     let info = colour.info;
     let pixels = colour.data;
     if (turn || dark) {
@@ -302,16 +312,20 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
     // Straightened, OCR width, one grey channel (rotating adds colour channels back)
     const straighten = (grey1) =>
       rawGrey(grey1, info.width, info.height).rotate(skew, { background: '#ffffff' }).resize({ width: OCR_WIDTH }).extractChannel(0);
-    await run('ocrClean', ocrPng(straighten(inkFree).clahe({ width: 64, height: 64, maxSlope: 3 }).median(3).sharpen({ sigma: 1 }).normalise()));
+    const cleanPng = await ocrPng(straighten(inkFree).clahe({ width: 64, height: 64, maxSlope: 3 }).median(3).sharpen({ sigma: 1 }).normalise());
+    trace.prepClean = since(prepStarted);
+    await run('ocrClean', cleanPng);
 
     if (!done()) {
       // 3. Black and white by local brightness, with every mark kept (black pen
       //    too), then long thin lines erased - underlines and strike-throughs
       //    go, the letter strokes they cross stay
+      prepStarted = performance.now();
       const { data, info: s } = await straighten(luminance(pixelInfo)).median(3).raw().toBuffer({ resolveWithObject: true });
       if (s.channels !== 1) throw new Error(`expected one grey channel, got ${s.channels}`);
       const bw = removeThinLines(adaptiveThreshold(data, s.width, s.height), s.width, s.height);
       const bwPng = await ocrPng(rawGrey(bw, s.width, s.height));
+      trace.prepBinary = since(prepStarted);
       await run('ocrBinary', bwPng);
       // 4. The same, read as scattered text (fields between marks)
       if (!done()) await run('ocrSparse', bwPng, { psm: PSM_SPARSE_TEXT });

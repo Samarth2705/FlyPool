@@ -152,6 +152,14 @@ test('when OCR readings disagree about the flight number by one character, it is
   assert.equal(demoVerifier({ ...TRIP, document: doc([{ text: `${lines('6E 2134')}\nConnecting: 6E 5321`, confidence: 90 }, { text: lines('6E 2134'), confidence: 85 }]) }).passed, true);
   // A single reading is judged as before
   assert.equal(demoVerifier({ ...TRIP, document: doc([{ text: lines('6E 2134'), confidence: 90 }]) }).passed, true);
+  // Only the start of the number read ("6E 2" - the rest blurred or cut off):
+  // asks for a clearer copy, never says the ticket is for another flight
+  const cut = demoVerifier({ ...TRIP, document: doc([{ text: lines('6E 2'), confidence: 60 }, { text: lines('6E 21'), confidence: 50 }]) });
+  assert.deepEqual(failedChecks(cut), ['document_flight_number']);
+  assert.match(cut.checks.find((c) => !c.passed).message, /couldn’t read the flight number on your document with confidence.*Upload a clearer/);
+  // ... but a complete different number alongside it is still a different flight
+  const other = demoVerifier({ ...TRIP, document: doc([{ text: `${lines('6E 2')}\nFlight 6E 5321`, confidence: 60 }]) });
+  assert.match(other.checks.find((c) => !c.passed).message, /shows flight .*6E 5321.*, not 6E 2134/);
 });
 
 // ---- the clean-up steps themselves ------------------------------------------------------

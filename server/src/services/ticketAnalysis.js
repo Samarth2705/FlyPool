@@ -256,7 +256,13 @@ export function analyzeTicket({ text = '', barcodes = [], variants = [] }, { tra
 
   const flightShown = Boolean(flightNumber && (flightNumbers.has(flightNumber) || showsFlightNumber(text, flightNumber)));
   // a barcode states the flight exactly; only OCR readings can disagree
-  const flightUncertain = flightShown && !passes.some((p) => p.flightNumber === flightNumber) && variants.length > 1 && flightReadingsDisagree(variants, flightNumber);
+  const readingsDisagree = flightShown && !passes.some((p) => p.flightNumber === flightNumber) && variants.length > 1 && flightReadingsDisagree(variants, flightNumber);
+  // Only the start of the entered number was read ("6E 2" for "6E 2134" - the
+  // rest blurred or off the edge) and nothing else: not a different flight,
+  // just unreadable. (A complete other number, or any barcode, still decides.)
+  const cutShort =
+    Boolean(flightNumber) && !flightShown && !passes.length && flightNumbers.size > 0 && [...flightNumbers].every((n) => n.length < flightNumber.length && flightNumber.startsWith(n));
+  const flightUncertain = readingsDisagree || cutShort;
 
   return {
     boardingPassBarcode: passes.length > 0,
