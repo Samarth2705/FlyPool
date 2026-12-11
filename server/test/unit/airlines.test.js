@@ -54,10 +54,12 @@ test('demo verification: deterministic results for the same input', () => {
   assert.equal(verify('IndiGo', '6E 2134').passed, true);
   assert.equal(verify('Indigo Airlines', 'IGO2134').passed, true);
   assert.deepEqual(verify('IndiGo', '6E 2134').flight, { airline: 'IndiGo', flightNumber: '6E2134', arrivalAirport: 'BOM' });
-  assert.equal(verify('IndiGo', 'AI 123').passed, false); // wrong airline
-  assert.equal(verify('Indigo Airlines', 'AI 123').passed, false); // previously passed (name not in list)
-  assert.equal(verify('Vistara', 'UK 945').passed, false); // unknown code is not treated as valid
-  assert.equal(verify('Some Airline', 'ZZ 999').passed, false);
+  // The airline NAME typed is not compared - the ticket's flight number decides
+  assert.equal(verify('IndiGo', 'AI 123').passed, true);
+  assert.equal(verify('IndiGo', 'AI 123').flight.airline, 'Air India'); // what the code really is
+  // A code FlyPool doesn't list is checked against the ticket like any other; the typed name is kept
+  assert.equal(verify('Some Airline', 'ZZ 999').passed, true);
+  assert.equal(verify('Some Airline', 'ZZ 999').flight.airline, 'Some Airline');
   assert.equal(verify('IndiGo', '6E 2134', '2026-10-01').passed, false); // date in the past
 });
 
@@ -69,8 +71,16 @@ test('demo verification never passes without a readable document', () => {
 });
 
 test('demo verification explains what failed', () => {
-  const result = verify('IndiGo', 'AI 123');
-  const failed = result.checks.find((c) => !c.passed);
-  assert.match(failed.message, /operated by Air India/);
-  assert.equal(result.flight.airline, 'Air India'); // what the code really is
+  // The ticket shows 6E 2134; the passenger entered 6E 2135
+  const result = demoVerifier({
+    airline: 'IndiGo',
+    flightNumber: '6E 2135',
+    travelDate: '2026-10-20',
+    today: '2026-10-11',
+    passengerName: 'Asha Verma',
+    document: { readable: true, source: 'pdf_text', barcodes: [], text: ticketLines({ name: 'MS ASHA VERMA', flightNumber: '6E 2134', date: '2026-10-20' }).join('\n') },
+  });
+  const failed = result.checks.filter((c) => !c.passed);
+  assert.deepEqual(failed.map((c) => c.name), ['document_flight_number']);
+  assert.match(failed[0].message, /shows flight 6E 2134, not 6E 2135/);
 });

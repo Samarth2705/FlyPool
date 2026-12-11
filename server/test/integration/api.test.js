@@ -409,11 +409,11 @@ test('trip creation persists, retries do not duplicate, current trip follows sta
 // ---- 14 + 15. flight verification ---------------------------------------------------
 test('verification failure keeps the trip unchanged and the passenger can retry', async () => {
   const p = await passenger({ verify: false, expectedArrivalTime: '09:00' });
-  const wrongAirline = await p.api('POST', `/trips/${p.id}/verification`, {
-    airline: 'Indigo Airlines', flightNumber: 'AI 123', scheduledArrivalTime: '11:30', document: ticketFor(p, { flightNumber: 'AI 123' }),
+  const wrongFlight = await p.api('POST', `/trips/${p.id}/verification`, {
+    airline: 'Air India', flightNumber: 'AI 124', scheduledArrivalTime: '11:30', document: ticketFor(p, { flightNumber: 'AI 123' }),
   });
-  assert.equal(wrongAirline.status, 422);
-  assert.match(wrongAirline.error.message, /operated by Air India/);
+  assert.equal(wrongFlight.status, 422);
+  assert.match(wrongFlight.error.message, /shows flight AI 123, not AI 124/);
 
   let trip = (await p.api('GET', `/trips/${p.id}`)).data.trip;
   assert.equal(trip.expectedArrivalTime, '09:00'); // not overwritten by the failed attempt
@@ -421,10 +421,12 @@ test('verification failure keeps the trip unchanged and the passenger can retry'
   assert.equal(trip.status, 'awaiting_verification');
   assert.equal(trip.verification.status, 'failed');
 
-  for (const [airline, flightNumber] of [['Some Airline', 'ZZ 999'], ['Vistara', 'UK 945']]) {
-    const unknown = await p.api('POST', `/trips/${p.id}/verification`, { airline, flightNumber, scheduledArrivalTime: '11:30', document: ticketFor(p, { airline, flightNumber }) });
-    assert.equal(unknown.status, 422, `${airline} ${flightNumber} must not verify`);
-  }
+  // An airline code FlyPool doesn't list is compared with the ticket like any other (here: a different number)
+  const unknown = await p.api('POST', `/trips/${p.id}/verification`, {
+    airline: 'Zed Air', flightNumber: 'ZZ 999', scheduledArrivalTime: '11:30', document: ticketFor(p, { airline: 'Zed Air', flightNumber: 'ZZ 998' }),
+  });
+  assert.equal(unknown.status, 422);
+  assert.match(unknown.error.message, /shows flight ZZ 998, not ZZ 999/);
   const malformed = await p.api('POST', `/trips/${p.id}/verification`, { airline: 'IndiGo', flightNumber: 'hello', scheduledArrivalTime: '11:30', document: ticketFor(p) });
   assert.equal(malformed.status, 400);
   const fakeFile = await p.api('POST', `/trips/${p.id}/verification`, {
@@ -478,7 +480,8 @@ test('Phase 15: the document is read - blank, unrelated and mismatched tickets a
   // Black image, unrelated photo, other flight, other date: each refused with its reason
   const attempts = [
     [T.asDocument(await T.blankImage('#000000'), 'image/jpeg'), 'document_readable', /looks blank/],
-    [T.asDocument(await T.photoImage(), 'image/jpeg'), 'ticket_document', /doesn’t look like a boarding pass/],
+    // nothing of the three details can be read: asked for a clearer ticket, not refused for anything unrelated
+    [T.asDocument(await T.photoImage(), 'image/jpeg'), ['document_flight_number', 'document_date', 'passenger_name'], /couldn’t find a flight number on your document. Upload a clearer/],
     [ticketFor(p, { flightNumber: 'AI 456', date }), 'document_flight_number', /shows flight AI 456, not AI 123/],
     [ticketFor(p, { flightNumber: 'AI 123', date: '2027-01-22' }), 'document_date', /but your trip is on 15 Jan 2027/],
     // Phase 3B: the passenger name must be the account holder's full name, in the passenger field
@@ -493,10 +496,10 @@ test('Phase 15: the document is read - blank, unrelated and mismatched tickets a
   ];
   for (const [document, check, message] of attempts) {
     const res = await send(document);
-    assert.equal(res.status, 422, check);
+    assert.equal(res.status, 422, String(check));
     assert.equal(res.error.code, 'VERIFICATION_FAILED');
     assert.match(res.error.message, message);
-    assert.deepEqual(res.error.details.map((d) => d.name), [check]);
+    assert.deepEqual(res.error.details.map((d) => d.name), [check].flat());
     assert.equal(/SHARMA|RAHUL/i.test(JSON.stringify(res)), false); // the name read off a ticket is never sent back
   }
   let trip = (await p.api('GET', `/trips/${p.id}`)).data.trip;
@@ -1550,13 +1553,11 @@ test('airports: Navi Mumbai trips store their airport, are verified against it, 
   assert.equal((await u.api('POST', '/trips', tripBody({ pickupTerminal: null, travelDate: date }))).error.details[0].field, 'pickupTerminal');
   assert.equal((await u.api('POST', '/trips', tripBody({ travelDate: date }))).data.trip.airport, 'BOM');
 
-  // Verification: a Mumbai Airport ticket can't verify a Navi Mumbai trip
+  // Verification compares only name, flight number and date: a ticket that names Mumbai
+  // Airport still verifies this Navi Mumbai trip, and the trip's own pickup airport is recorded
   const verify = (document) =>
     u.api('POST', `/trips/${created.data.trip.id}/verification`, { airline: 'Air India', flightNumber: 'AI123', scheduledArrivalTime: '10:00', document });
-  const wrongAirport = await verify(ticketFor(u, { date, to: 'BOM Mumbai T2' }));
-  assert.equal(wrongAirport.status, 422);
-  assert.match(wrongAirport.error.message, /Your ticket is for Mumbai Airport \(BOM\), but your trip is from Navi Mumbai Airport \(NMI\)/);
-  const ok = await verify(ticketFor(u, { date, to: 'NMI Navi Mumbai T1' }));
+  const ok = await verify(ticketFor(u, { date, to: 'BOM Mumbai T2' }));
   assert.equal(ok.status, 200, JSON.stringify(ok.error));
   assert.equal(ok.data.trip.flight.arrivalAirport, 'NMI');
   assert.equal(ok.data.trip.flight.arrivalTerminal, 'T1');
@@ -1581,7 +1582,7 @@ test('airports: Navi Mumbai trips store their airport, are verified against it, 
   assert.ok((await A.api('GET', `/trips/${A.id}/ride`)).data.ride.pool.fare.roadKm < 20);
 });
 
-test('arrival airport: tickets must arrive (not leave); pickups away from the airport record the airport the ticket shows, never an assumed one', async () => {
+test('arrival airport: never a reason to refuse; airport pickups record the pickup airport, pickups elsewhere the airport the ticket shows - never an assumed one', async () => {
   const date = '2027-01-22';
   const verify = (p, document) =>
     p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber: 'AI123', scheduledArrivalTime: '10:00', document });
@@ -1592,21 +1593,16 @@ test('arrival airport: tickets must arrive (not leave); pickups away from the ai
     return { ...u, id: created.data.trip.id };
   };
 
-  // Mumbai Airport trip: a PDF e-ticket for the flight LEAVING Mumbai is refused (no barcode needed)
+  // Mumbai Airport trip: an e-ticket for the flight LEAVING Mumbai is accepted (only name,
+  // flight number and date are compared); the pickup airport and terminal are recorded
   const A = await unverified({});
   const leaving = await verify(A, ticketFor(A, { date, from: 'BOM Mumbai T2', to: 'DEL Delhi' }));
-  assert.equal(leaving.status, 422);
-  assert.match(leaving.error.message, /a flight leaving Mumbai/);
-  assert.equal((await Trip.findById(A.id)).status, 'awaiting_verification');
-  const arriving = await verify(A, ticketFor(A, { date, from: 'DEL Delhi', to: 'BOM Mumbai T2' }));
-  assert.equal(arriving.status, 200, JSON.stringify(arriving.error));
-  assert.deepEqual([arriving.data.trip.flight.arrivalAirport, arriving.data.trip.flight.arrivalTerminal], ['BOM', 'T2']);
+  assert.equal(leaving.status, 200, JSON.stringify(leaving.error));
+  assert.deepEqual([leaving.data.trip.flight.arrivalAirport, leaving.data.trip.flight.arrivalTerminal], ['BOM', 'T2']);
 
   // Pickup away from the airport: the airport the ticket shows is stored - Navi Mumbai here, not "BOM"
   const B = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });
   assert.equal((await B.api('GET', `/trips/${B.id}`)).data.trip.airport, null);
-  assert.equal((await verify(B, ticketFor(B, { date, from: 'NMI Navi Mumbai', to: 'DEL Delhi' }))).status, 422); // leaving Navi Mumbai
-  assert.equal((await verify(B, ticketFor(B, { date, from: 'DEL Delhi', to: 'GOI Goa' }))).status, 422); // not to Mumbai at all
   const nmi = await verify(B, ticketFor(B, { date, from: 'DEL Delhi', to: 'NMI Navi Mumbai T1' }));
   assert.equal(nmi.status, 200, JSON.stringify(nmi.error));
   assert.equal(nmi.data.trip.airport, null); // the PICKUP is still not an airport
@@ -1617,6 +1613,12 @@ test('arrival airport: tickets must arrive (not leave); pickups away from the ai
   // ... and still can't share (only airport pickups can), but can travel alone
   assert.equal((await choose(B, { mode: 'shared', vehicleType: 'sedan' })).error.code, 'SHARING_UNAVAILABLE');
   assert.equal((await choose(B, { mode: 'solo', vehicleType: 'sedan' })).status, 200);
+
+  // A ticket that doesn't arrive in Mumbai at all: verified, airport left unknown (null, never assumed)
+  const E = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });
+  const goa = await verify(E, ticketFor(E, { date, from: 'DEL Delhi', to: 'GOI Goa' }));
+  assert.equal(goa.status, 200, JSON.stringify(goa.error));
+  assert.equal(goa.data.trip.flight.arrivalAirport, null);
 
   // A ticket that names both airports without a route: verified, airport left unknown (null, not "BOM")
   const C = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });

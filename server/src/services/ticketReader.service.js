@@ -22,7 +22,9 @@ import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { extractText, getDocumentProxy } from 'unpdf';
 import { AppError } from '../utils/AppError.js';
 import { env } from '../config/env.js';
-import { findAirlineName, ticketTermsIn } from './ticketAnalysis.js';
+import { analyzeTicket, findAirlineName, ticketTermsIn } from './ticketAnalysis.js';
+import { adaptiveThreshold, estimateSkew, inkRemovedGrey, luminance, removeThinLines } from './ticketImagePrep.js';
+import { parseFlightNumber } from '../data/airlines.js';
 
 const require = createRequire(import.meta.url);
 
@@ -76,6 +78,10 @@ const BLANK_STDEV = 6; // brightness spread (0-255) below this = blank / one col
 const OCR_WIDTH = 1600; // px: images are scaled to this width for OCR (wider: much slower on photos, no better on tickets)
 const QUICK_OCR_WIDTH = 800; // px: first, cheap pass - is there readable text at all?
 const MIN_QUICK_CONFIDENCE = 40; // documents score 80-95 here, photos with no text about 15-20
+const MIN_QUICK_CONFIDENCE_MARKED = 30; // a ticket covered in pen marks can score 30-40; photos still well below
+const CLEAR_QUICK_CONFIDENCE = 60; // below this, the image may be turned sideways or upside down
+const DEADLINE_SHARE = 0.75; // extra OCR passes only start if they can end within this share of the read time limit
+const MIN_FULL_PASS_MS = 2000; // time kept for one full OCR pass after the turn checks
 const DARK_MEAN = 110; // average brightness below this = light text on dark (dark mode): inverted for OCR
 const MAX_PDF_PAGES = 10;
 const MIN_TEXT_CHARS = 20; // letters/digits needed to count as "has text"
@@ -118,16 +124,23 @@ function ocrWorker(trace) {
   return workerPromise;
 }
 
-async function ocr(png, trace, stage) {
+// Tesseract's own default page layout mode (one block of text); SPARSE_TEXT
+// finds text scattered anywhere - single fields between pen marks
+const PSM_DEFAULT = '6';
+const PSM_SPARSE_TEXT = '11';
+
+async function ocr(png, trace, stage, { psm = null } = {}) {
   clearTimeout(idleTimer);
   const started = performance.now();
   if (trace) trace.stage = stage;
   const worker = await ocrWorker(trace);
   try {
+    if (psm) await worker.setParameters({ tessedit_pageseg_mode: psm });
     const { data } = await worker.recognize(png);
     if (trace) trace[stage] = since(started);
     return { text: data.text ?? '', confidence: Math.round(data.confidence ?? 0) };
   } finally {
+    if (psm) await worker.setParameters({ tessedit_pageseg_mode: PSM_DEFAULT }).catch(() => {});
     idleTimer = setTimeout(stopTicketReader, IDLE_MS);
     idleTimer.unref();
   }
@@ -144,10 +157,32 @@ export async function stopTicketReader() {
 // ---- images --------------------------------------------------------------------
 const SHARP_FORMAT = { 'image/jpeg': 'jpeg', 'image/png': 'png', 'image/webp': 'webp' };
 
-async function readImage(bytes, mimeType, trace = {}) {
+// Have the trip's three details been read? (fields: { flightNumber, travelDate,
+// passengerName, airport } - see readTicketDocument)
+function fieldsRead(passes, barcodes, fields) {
+  const facts = analyzeTicket(
+    { text: passes.map((p) => p.text).join('\n\n'), barcodes, variants: passes },
+    { ...fields, flightNumber: parseFlightNumber(fields.flightNumber)?.normalized ?? null },
+  );
+  return facts.flightMatched && facts.dates.some((d) => facts.acceptedDates.includes(d)) && facts.nameMatched;
+}
+
+// A greyscale pixel buffer as an image
+const rawGrey = (data, width, height) => sharp(data, { raw: { width, height, channels: 1 } });
+// An image for OCR, marked 300 dpi (OCR warns about, and misjudges text size
+// on, images without a resolution - as images built from pixels are)
+const ocrPng = (image) => image.withMetadata({ density: 300 }).png().toBuffer();
+
+async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline = Infinity, control = { abandoned: false } } = {}) {
+  // A read that took too long is abandoned (readTicketDocument): it must not go
+  // on using the shared OCR engine in the background, slowing the next upload
+  const stillWanted = () => {
+    if (control.abandoned) throw new Error('reading abandoned after the time limit');
+  };
   const input = () => sharp(bytes, { failOn: 'truncated', limitInputPixels: MAX_IMAGE_PIXELS });
   let meta;
   let grey;
+  let colour = null;
   let started = performance.now();
   trace.stage = 'decode';
   try {
@@ -155,6 +190,10 @@ async function readImage(bytes, mimeType, trace = {}) {
     if (meta.format !== SHARP_FORMAT[mimeType]) throw new Error('format mismatch');
     // Full decode (catches corrupted / truncated data), upright, greyscale
     grey = await input().rotate().greyscale().resize({ width: OCR_WIDTH, withoutEnlargement: true }).png().toBuffer();
+    // In colour too, for removing pen ink in the alternative passes
+    if (fields) {
+      colour = await input().rotate().removeAlpha().toColourspace('srgb').resize({ width: OCR_WIDTH, withoutEnlargement: true }).raw().toBuffer({ resolveWithObject: true });
+    }
   } catch {
     throw invalid('This image is damaged or not a real JPG, PNG or WebP file. Please choose it again.');
   }
@@ -189,21 +228,107 @@ async function readImage(bytes, mimeType, trace = {}) {
 
   // For OCR: scaled, dark mode inverted, camera grain removed (a 3px median
   // keeps text strokes but makes noisy photos about twice as fast), contrast stretched
-  const prepare = (width) => {
-    let image = sharp(grey).resize({ width, withoutEnlargement: width < OCR_WIDTH });
+  let base = grey;
+  const prepare = (width, source = base) => {
+    let image = sharp(source).resize({ width, withoutEnlargement: width < OCR_WIDTH });
     if (dark) image = image.negate({ alpha: false });
     return image.median(3).normalise().png().toBuffer();
   };
+  const looksLikeTicket = (q, minConfidence) => q.confidence >= minConfidence || ticketTermsIn(q.text) > 0 || Boolean(findAirlineName(q.text));
   // A quick pass on a small copy first: an image with no readable text (a
   // photo) stops here instead of spending ~10 s of OCR on its texture. A
   // ticket with coloured bands or a watermark can score low on the small copy
   // too, so the full pass also runs whenever the quick text already shows a
   // ticket word or an airline name.
-  const quick = await ocr(await prepare(QUICK_OCR_WIDTH), trace, 'ocrQuick');
+  let quick = await ocr(await prepare(QUICK_OCR_WIDTH), trace, 'ocrQuick');
   trace.quickConfidence = quick.confidence;
-  const looksLikeTicket = quick.confidence >= MIN_QUICK_CONFIDENCE || ticketTermsIn(quick.text) > 0 || Boolean(findAirlineName(quick.text));
-  const { text, confidence } = looksLikeTicket ? await ocr(await prepare(OCR_WIDTH), trace, 'ocrFull') : quick;
-  return { readable: true, source: barcodes.length ? 'barcode+ocr' : 'ocr', text, barcodes, confidence };
+  // Turned sideways or upside down (a phone photo): the quick pass reads
+  // poorly. Try the other three ways up and keep one that reads clearly better.
+  let turn = 0;
+  if (fields && quick.confidence < CLEAR_QUICK_CONFIDENCE && ticketTermsIn(quick.text) < 2) {
+    let quickMs = trace.ocrQuick ?? 0;
+    for (const angle of [90, 270, 180]) {
+      stillWanted();
+      // leave time for the full read afterwards (slower servers)
+      if (performance.now() + quickMs * 1.3 + MIN_FULL_PASS_MS > deadline) break;
+      const turned = await sharp(grey).rotate(angle).png().toBuffer();
+      const t0 = performance.now();
+      const q = await ocr(await prepare(QUICK_OCR_WIDTH, turned), trace, `ocrTurn${angle}`);
+      quickMs = performance.now() - t0;
+      if (q.confidence >= Math.max(quick.confidence + 15, MIN_QUICK_CONFIDENCE)) [quick, turn, base] = [q, angle, turned];
+    }
+    if (turn) trace.turned = turn;
+  }
+  // Someone wrote on the ticket: marks lower the quick score, so with the trip's
+  // details to look for, a lower score still gets a full read
+  if (!looksLikeTicket(quick, fields ? MIN_QUICK_CONFIDENCE_MARKED : MIN_QUICK_CONFIDENCE)) {
+    return { readable: true, source: barcodes.length ? 'barcode+ocr' : 'ocr', text: quick.text, barcodes, confidence: quick.confidence };
+  }
+
+  // Full passes. With the trip's details (fields), alternative clean-ups are
+  // tried one by one until its flight number, travel date and passenger name
+  // are all read - or time runs out (a pass only starts if it can finish
+  // before the deadline). Every pass's text is kept; the verifier reads them together.
+  const passes = [];
+  let lastPassMs = 0;
+  const run = async (stage, png, options) => {
+    stillWanted();
+    if (passes.length && performance.now() + lastPassMs * 1.3 > deadline) {
+      trace.skipped = (trace.skipped ? `${trace.skipped},` : '') + stage;
+      return;
+    }
+    const t0 = performance.now();
+    const result = await ocr(await png, trace, stage, options);
+    lastPassMs = performance.now() - t0;
+    passes.push({ variant: stage, ...result });
+  };
+  const done = () => fields && fieldsRead(passes, barcodes, fields);
+
+  await run('ocrFull', prepare(OCR_WIDTH));
+  if (fields && !done()) {
+    // 2. Coloured pen ink removed, straightened, local contrast, sharpened
+    let info = colour.info;
+    let pixels = colour.data;
+    if (turn || dark) {
+      let image = sharp(pixels, { raw: { width: info.width, height: info.height, channels: info.channels } });
+      if (turn) image = image.rotate(turn);
+      if (dark) image = image.negate({ alpha: false });
+      ({ data: pixels, info } = await image.raw().toBuffer({ resolveWithObject: true }));
+    }
+    const pixelInfo = { data: pixels, width: info.width, height: info.height, channels: info.channels };
+    const inkFree = inkRemovedGrey(pixelInfo);
+    const skew = estimateSkew(inkFree, info.width, info.height);
+    if (skew) trace.skew = skew;
+    // Straightened, OCR width, one grey channel (rotating adds colour channels back)
+    const straighten = (grey1) =>
+      rawGrey(grey1, info.width, info.height).rotate(skew, { background: '#ffffff' }).resize({ width: OCR_WIDTH }).extractChannel(0);
+    await run('ocrClean', ocrPng(straighten(inkFree).clahe({ width: 64, height: 64, maxSlope: 3 }).median(3).sharpen({ sigma: 1 }).normalise()));
+
+    if (!done()) {
+      // 3. Black and white by local brightness, with every mark kept (black pen
+      //    too), then long thin lines erased - underlines and strike-throughs
+      //    go, the letter strokes they cross stay
+      const { data, info: s } = await straighten(luminance(pixelInfo)).median(3).raw().toBuffer({ resolveWithObject: true });
+      if (s.channels !== 1) throw new Error(`expected one grey channel, got ${s.channels}`);
+      const bw = removeThinLines(adaptiveThreshold(data, s.width, s.height), s.width, s.height);
+      const bwPng = await ocrPng(rawGrey(bw, s.width, s.height));
+      await run('ocrBinary', bwPng);
+      // 4. The same, read as scattered text (fields between marks)
+      if (!done()) await run('ocrSparse', bwPng, { psm: PSM_SPARSE_TEXT });
+    }
+  }
+  trace.passes = passes.length;
+  return {
+    readable: true,
+    source: barcodes.length ? 'barcode+ocr' : 'ocr',
+    text: passes.map((p) => p.text).join('\n\n'),
+    barcodes,
+    // the clearest pass
+    confidence: Math.max(...passes.map((p) => p.confidence)),
+    // each pass separately (in memory only, like the text): lets the verifier
+    // notice passes that disagree about the flight number
+    variants: passes.map(({ variant, text, confidence }) => ({ variant, text, confidence })),
+  };
 }
 
 // ---- PDFs ------------------------------------------------------------------------
@@ -227,31 +352,38 @@ async function readPdf(bytes) {
   }
 }
 
-// { kind: 'image'|'pdf', mimeType, bytes } ->
-//   { readable: false, problem } | { readable: true, source, text, barcodes, confidence }
+// { kind: 'image'|'pdf', mimeType, bytes, fields? } ->
+//   { readable: false, problem } | { readable: true, source, text, barcodes, confidence, variants? }
+// fields (optional): the trip's { flightNumber, travelDate, passengerName, airport }.
+//   With them, an image that is hard to read (pen marks, tilt, blur) gets
+//   alternative OCR passes until those three details are read; they only
+//   steer the reading - the verifier still compares everything itself.
 // Throws 400 INVALID_DOCUMENT for corrupted files, 503 if reading takes too long.
-export async function readTicketDocument({ kind, mimeType, bytes }) {
+export async function readTicketDocument({ kind, mimeType, bytes, fields = null }) {
   const trace = { kind, kb: Math.round(bytes.length / 1024), stage: 'start' };
   const started = performance.now();
   let outcome = 'error';
   let timer;
+  const control = { abandoned: false };
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
       outcome = `timeout during ${trace.stage}`;
+      control.abandoned = true;
       // Stop the OCR still working on this image, so the next upload isn't stuck behind it
       stopTicketReader().catch(() => {});
       reject(new AppError(503, 'DOCUMENT_READ_TIMEOUT', 'Reading your document took too long. Please try again, or upload a clearer, smaller image.'));
     }, env.documentReadTimeoutMs);
   });
   try {
-    const result = await Promise.race([kind === 'pdf' ? readPdf(bytes) : readImage(bytes, mimeType, trace), timeout]);
+    const deadline = started + env.documentReadTimeoutMs * DEADLINE_SHARE;
+    const result = await Promise.race([kind === 'pdf' ? readPdf(bytes) : readImage(bytes, mimeType, trace, { fields, deadline, control }), timeout]);
     outcome = result.readable ? `read (${result.source})` : `unreadable (${result.problem})`;
     return result;
   } finally {
     clearTimeout(timer);
     if (logTimings) {
       const { stage, ...facts } = trace;
-      const parts = Object.entries(facts).map(([k, v]) => `${k}=${typeof v === 'number' && !['kb', 'barcodes', 'quickConfidence'].includes(k) ? `${v}ms` : v}`);
+      const parts = Object.entries(facts).map(([k, v]) => `${k}=${typeof v === 'number' && !['kb', 'barcodes', 'quickConfidence', 'passes', 'skew', 'turned'].includes(k) ? `${v}ms` : v}`);
       console.log(`[ticket-reader] ${outcome} in ${since(started)}ms: ${parts.join(' ')}`);
     }
   }

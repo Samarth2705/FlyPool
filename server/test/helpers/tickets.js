@@ -203,3 +203,102 @@ export function demoBoardingPassPdf(details) {
     'DEMO document for testing. Not issued by any airline. Not valid for travel or check-in.',
   ]);
 }
+
+// ---- tickets people have written on (handwriting, pen marks, blur, tilt) ----------
+// Synthetic marks drawn over the generated tickets above, always the same for a
+// given seed. Coordinates on ticketImage(lines): line i has its baseline at
+// y = 90 + 64 i (36 px text from x = 40).
+
+// A small deterministic random generator (same marks every run)
+export function seededRandom(seed) {
+  let s = seed >>> 0;
+  return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32);
+}
+
+const PEN = { blue: '#1f3fbf', black: '#151515', red: '#c4161c' };
+const penPath = (points, colour, width) =>
+  `<path d="${points.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ')}" fill="none" stroke="${PEN[colour] ?? colour}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>`;
+
+// SVG pen marks, for annotate()
+export const penMarks = {
+  // a zig-zag scribble inside a box
+  scribble: (random, x, y, w, h, colour = 'blue', width = 4) => penPath(Array.from({ length: 14 }, () => [x + random() * w, y + random() * h]), colour, width),
+  // a hand-drawn ellipse around a box
+  circle: (random, x, y, w, h, colour = 'red', width = 4) => {
+    const points = [];
+    for (let a = 0; a <= 2 * Math.PI + 0.5; a += 0.15) points.push([x + w / 2 + (w / 2 + 6 * random()) * Math.cos(a), y + h / 2 + (h / 2 + 4 * random()) * Math.sin(a)]);
+    return penPath(points, colour, width);
+  },
+  // a slightly uneven straight line (underline / strike-through)
+  line: (random, x1, y, x2, colour = 'blue', width = 4) => {
+    const points = [];
+    for (let x = x1; x <= x2; x += 40) points.push([x, y + (random() - 0.5) * 5]);
+    return penPath(points, colour, width);
+  },
+  // a handwritten note
+  note: (x, y, text, colour = 'blue', size = 34, angle = -4) =>
+    `<text x="${x}" y="${y}" font-family="'Segoe Print', 'Comic Sans MS', cursive" font-size="${size}" fill="${PEN[colour] ?? colour}" transform="rotate(${angle} ${x} ${y})">${escapeXml(text)}</text>`,
+  // a solid bar: the text under it is gone
+  bar: (x, y, w, h) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#111"/>`,
+};
+
+// Draws the marks over a PNG, then optionally blurs, rotates and saves as JPEG
+export async function annotate(png, marks = [], { blur = 0, rotate = 0, jpeg = 0 } = {}) {
+  const { width, height } = await sharp(png).metadata();
+  const overlay = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${marks.join('')}</svg>`);
+  let image = sharp(await sharp(png).composite([{ input: overlay }]).png().toBuffer());
+  if (blur) image = sharp(await image.blur(blur).png().toBuffer());
+  if (rotate) image = sharp(await image.rotate(rotate, { background: '#ffffff' }).png().toBuffer());
+  return jpeg ? image.jpeg({ quality: jpeg }).toBuffer() : image.png().toBuffer();
+}
+
+// Another layout: an e-ticket table (labels in one row, values in the next)
+export async function tableTicketImage({ name, flightNumber, date, airline = 'IndiGo' }) {
+  const t = (x, y, size, text, weight = 400, fill = '#111') =>
+    `<text x="${x}" y="${y}" font-family="Verdana, Arial, sans-serif" font-size="${size}" font-weight="${weight}" fill="${fill}">${escapeXml(text)}</text>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="520"><rect width="1400" height="520" fill="#fff"/>
+    <rect x="0" y="0" width="1400" height="90" fill="#f2f2f2"/>${t(40, 60, 40, `${airline} e-Ticket Itinerary`, 700)}
+    <line x1="30" y1="200" x2="1370" y2="200" stroke="#999" stroke-width="2"/>
+    ${t(40, 180, 24, 'PASSENGER NAME', 700, '#444')}${t(560, 180, 24, 'FLIGHT', 700, '#444')}${t(860, 180, 24, 'DATE', 700, '#444')}${t(1160, 180, 24, 'CLASS', 700, '#444')}
+    ${t(40, 250, 32, name)}${t(560, 250, 32, flightNumber)}${t(860, 250, 32, date)}${t(1160, 250, 32, 'Economy')}
+    <line x1="30" y1="290" x2="1370" y2="290" stroke="#999" stroke-width="2"/>
+    ${t(40, 360, 26, 'Booking reference: X7K2QZ    Baggage: 15 kg    Check-in closes 45 min before departure')}
+    ${t(40, 420, 26, 'Departure: Delhi (DEL) T1    Arrival: Mumbai (BOM) T2')}
+  </svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+// A different airline format: SpiceJet-style details in a serif font, the name
+// as SURNAME/GIVEN TITLE and a compact date (20JAN27). Generic layout marked
+// DEMO - not a copy of any airline's real boarding pass.
+export async function spiceJetStyleImage({ name = 'VERMA/ASHA MS', flightNumber = 'SG 8169', date = '20JAN27' } = {}) {
+  const t = (x, y, size, text, weight = 400, fill = '#1a1a1a') =>
+    `<text x="${x}" y="${y}" font-family="Georgia, 'Times New Roman', serif" font-size="${size}" font-weight="${weight}" fill="${fill}">${escapeXml(text)}</text>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="600"><rect width="1500" height="600" fill="#fffdf8"/>
+    <rect x="0" y="0" width="1500" height="100" fill="#ececec"/>${t(40, 66, 44, 'SpiceJet', 700)}${t(980, 66, 30, 'BOARDING PASS (DEMO)', 700, '#555')}
+    ${t(40, 170, 22, 'NAME OF PASSENGER', 700, '#666')}${t(40, 214, 36, name)}
+    ${t(40, 300, 22, 'FLIGHT', 700, '#666')}${t(340, 300, 22, 'DATE', 700, '#666')}${t(640, 300, 22, 'SEAT', 700, '#666')}${t(900, 300, 22, 'GATE', 700, '#666')}
+    ${t(40, 344, 34, flightNumber)}${t(340, 344, 34, date)}${t(640, 344, 34, '21F')}${t(900, 344, 34, 'B7')}
+    ${t(40, 430, 26, 'DEL Delhi  ->  BOM Mumbai T1     Boarding 07:35     PNR QW8E2R')}
+    ${t(40, 540, 20, 'DEMO - NOT VALID FOR TRAVEL. Synthetic test document.', 400, '#888')}
+  </svg>`;
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+// Poor lighting: a shadow darkening one side of the photo, plus camera grain
+export async function poorLighting(png, { grain = 18, seed = 1 } = {}) {
+  const { width, height } = await sharp(png).metadata();
+  const shadow = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><defs><linearGradient id="s" x1="0" x2="1" y1="0" y2="0.3"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="0.55"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#s)"/></svg>`);
+  const { data, info } = await sharp(png).composite([{ input: shadow }]).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const random = seededRandom(seed);
+  for (let i = 0; i < data.length; i += 1) data[i] = Math.max(0, Math.min(255, data[i] + Math.round((random() - 0.5) * 2 * grain)));
+  return sharp(data, { raw: { width: info.width, height: info.height, channels: info.channels } }).jpeg({ quality: 80 }).toBuffer();
+}
+
+// Partly hidden: a sticky note over part of the ticket, highlighter over a line,
+// a coffee stain - things that cover text without being pen marks
+export const coverings = {
+  stickyNote: (x, y, w, h, angle = 4) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#fff59d" transform="rotate(${angle} ${x + w / 2} ${y + h / 2})"/>`,
+  highlighter: (x, y, w, h) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="#ffeb3b" opacity="0.45"/>`,
+  stain: (cx, cy, r) => `<circle cx="${cx}" cy="${cy}" r="${r}" fill="#8d6e63" opacity="0.3"/><circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#6d4c41" stroke-width="5" opacity="0.4"/>`,
+};

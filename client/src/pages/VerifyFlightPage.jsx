@@ -5,8 +5,9 @@
 // they continue to step 3.
 //
 // Verification is a clearly labelled DEMO: the server reads the document
-// (OCR / PDF text / boarding-pass barcode) and checks it shows the passenger's
-// name, the flight, the date and Mumbai - but no airline service is connected,
+// (OCR / PDF text / boarding-pass barcode) and checks it shows the same three
+// details as the trip - the passenger's name, the flight number and the travel
+// date (nothing else is compared) - but no airline service is connected,
 // so it can't prove a ticket is genuine. The document is never stored.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
@@ -80,7 +81,7 @@ function HelpPanel() {
       </div>
       <p className="mt-4 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
         <span className="font-semibold">Demo verification:</span> FlyPool reads your ticket and checks that it shows
-        your name, this flight number, your travel date and Mumbai. It can&apos;t tell whether a ticket is genuine -
+        your name, this flight number and your travel date. It can&apos;t tell whether a ticket is genuine -
         nothing is confirmed with the airline.
       </p>
     </Card>
@@ -279,7 +280,7 @@ export default function VerifyFlightPage() {
     : parsedFlight?.airline
       ? `${parsedFlight.code} is ${parsedFlight.airline.name}.`
       : parsedFlight
-        ? `Airline code ${parsedFlight.code} isn't one we can check yet.`
+        ? `Airline code ${parsedFlight.code} - type the airline’s name below.`
         : undefined;
 
   const editLink = trip && !verified && !cancelled && (
@@ -411,7 +412,7 @@ export default function VerifyFlightPage() {
                       <p className="mt-2 text-rose-700/90 dark:text-rose-300/90">
                         {failure.canRetry
                           ? 'Your trip and document are still here. Check your connection and try again.'
-                          : 'Check that the flight number and airline match your ticket, then try again.'}
+                          : 'Check that the flight number and travel date match your ticket, and that it’s in your name, then try again.'}
                       </p>
                     </Alert>
                   )}

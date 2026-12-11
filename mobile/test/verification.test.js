@@ -360,7 +360,8 @@ test('a random screenshot is refused: the server’s reason is shown and the tri
   await press(verifyButton());
 
   expect(await screen.findByText('Your flight couldn’t be verified')).toBeTruthy();
-  expect(screen.getByText(/doesn’t look like a boarding pass or e-ticket/)).toBeTruthy();
+  // None of the three details (name, flight number, date) can be read: asked for a clearer ticket
+  expect(screen.getByText(/couldn’t find a flight number on your document\. Upload a clearer photo, screenshot or PDF/)).toBeTruthy();
   expect(screen.queryByText('Flight verified successfully.')).toBeNull();
   expect(screen).toHavePathname(`/trip/${trip.id}/verify`);
   const saved = await serverTrip(user, trip);
@@ -494,12 +495,11 @@ test('missing details are listed and nothing is sent', async () => {
 test('a failed check shows the server’s message; fixing it and retrying works', async () => {
   const { user, trip } = await openVerify();
   await uploadFile('e-ticket.pdf', pdfFor(trip), 'application/pdf');
-  await enterFlight('6E 2134');
-  await typeInto(screen.getByTestId('airline'), 'Air India'); // doesn't match the 6E code
+  await enterFlight('6E 2135'); // the ticket shows 6E 2134
 
   await press(verifyButton());
   expect(await screen.findByText('Your flight couldn’t be verified')).toBeTruthy();
-  expect(screen.getByText(/6E2134 is operated by IndiGo, but the airline entered is "Air India"\./)).toBeTruthy();
+  expect(screen.getByText(/Your document shows flight 6E 2134, not 6E 2135\. Check the flight number\./)).toBeTruthy();
   expect(screen.queryByText('Flight verified successfully.')).toBeNull();
   expect(screen).toHavePathname(`/trip/${trip.id}/verify`);
   const failed = await serverTrip(user, trip);
@@ -507,20 +507,28 @@ test('a failed check shows the server’s message; fixing it and retrying works'
   expect(failed.verification.status).toBe('failed');
   expect(screen.getByTestId('ticket-selected')).toBeTruthy(); // the document is still here
 
-  await typeInto(screen.getByTestId('airline'), 'IndiGo');
+  await enterFlight('6E 2134');
   expect(verifyButton()).toHaveTextContent('Try again');
   await verifyAndExpectSuccess(trip);
   expect(verificationPosts(trip)).toHaveLength(2);
 });
 
-test('an airline code the server cannot check is reported as such', async () => {
-  const { trip } = await openVerify();
+test('only name, flight number and date are compared: a different airline name typed still verifies', async () => {
+  const { user, trip } = await openVerify();
   await uploadFile('e-ticket.pdf', pdfFor(trip), 'application/pdf');
+  await enterFlight('6E 2134');
+  await typeInto(screen.getByTestId('airline'), 'Air India'); // not the 6E airline - no longer a reason to refuse
+  await verifyAndExpectSuccess(trip);
+  expect((await serverTrip(user, trip)).flight.airline).toBe('IndiGo'); // the flight code decides
+});
+
+test('an airline code FlyPool doesn’t list is still checked against the ticket', async () => {
+  const { trip } = await openVerify();
+  await uploadFile('e-ticket.pdf', pdfFor(trip, { airline: 'Zed Air', flightNumber: 'ZZ 123' }), 'application/pdf');
   await enterFlight('ZZ 123');
-  expect(screen.getByText('Airline code ZZ isn’t one we can check yet.')).toBeTruthy();
+  expect(screen.getByText('Airline code ZZ - type the airline’s name below.')).toBeTruthy();
   await typeInto(screen.getByTestId('airline'), 'Zed Air');
-  await press(verifyButton());
-  expect(await screen.findByText(/We can't check flights with airline code ZZ yet/)).toBeTruthy();
+  await verifyAndExpectSuccess(trip);
 });
 
 // ---- 14: duplicates, network failures --------------------------------------

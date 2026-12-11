@@ -7,11 +7,12 @@
 //      is not blank, tiny, damaged or a PDF without text.
 //   3. Extraction: boarding-pass barcode (IATA BCBP) and/or the printed text
 //      (OCR for images, the text layer for PDFs).
-//   4. Consistency (demoVerifier below): the document must look like a
-//      boarding pass / e-ticket AND show the flight number entered, the trip's
-//      date, the trip's airport (Mumbai BOM or Navi Mumbai NMI), and a
-//      passenger name that matches the account holder's full name
-//      (passengerName.js). A mismatch is refused.
+//   4. Consistency (demoVerifier below): the document must show the SAME
+//      flight number, travel date and passenger name (the account holder's
+//      full name - passengerName.js) as the trip. Nothing else on the ticket
+//      (airline name, airports, terminal, times, seat, gate, PNR) is compared.
+//      A detail that differs is refused; one that can't be read asks for a
+//      clearer copy.
 //   5. Authenticity: NOT ESTABLISHED. Nothing here contacts the airline. A
 //      fabricated document that contains the right text passes the checks
 //      above, so results are stored with method "demo" and labelled "demo
@@ -24,9 +25,8 @@
 // registerFlightVerifier("name", fn) and set FLIGHT_VERIFICATION_MODE=name.
 // It gets the same input as demoVerifier and must return the same shape.
 import { AppError } from '../utils/AppError.js';
-import { parseFlightNumber, nameMatchesAirline } from '../data/airlines.js';
+import { parseFlightNumber } from '../data/airlines.js';
 import { analyzeTicket, extractFlightDetails } from './ticketAnalysis.js';
-import { airportByCode } from '../data/mumbaiAreas.js';
 import { env } from '../config/env.js';
 
 // 3 MB: base64 makes it ~4 MB, under the ~4.5 MB request limit of serverless hosts (Vercel)
@@ -98,129 +98,104 @@ const extractionFacts = (document, facts, flightNumber) => ({
   boardingPassBarcode: facts.boardingPassBarcode,
 });
 
-// Demo verification: the document must be readable and agree with the trip.
+// Demo verification: the document must be readable and show the SAME three
+// details as the trip - nothing else on the ticket is compared:
+//   1. flight number   (spaces, hyphens, case, leading zeros and common OCR
+//                       look-alikes are tolerated - ticketAnalysis.js)
+//   2. travel date     (any format tickets use; the day before also counts:
+//                       an overnight flight's ticket shows its departure date)
+//   3. passenger name  (the passenger-name field, the account holder's full
+//                       name - passengerName.js)
+// Each one is either found and matching (passes), found and different (a
+// real mismatch: refused), or not found (refused with "upload a clearer
+// copy" - never for an unrelated detail). The airline name, airports,
+// terminal, times, seat, gate and PNR are not compared.
 // input: { airline, flightNumber, travelDate, today, passengerName, airport, document }
-//   airport: the trip's airport code ("BOM" / "NMI"), or null for a pickup away from an airport
+//   airline: as typed - only stored when the flight code isn't a known airline
+//   airport: the trip's airport code ("BOM" / "NMI") - only used to record which
+//            airport the ticket shows, never to refuse it
 //   document: from readTicketDocument() - { readable, problem } or { readable, source, text, barcodes, confidence }
 // Returns { passed, checks: [{ name, passed, message }], flight, extraction }
 export function demoVerifier({ airline, flightNumber, travelDate, today, passengerName, airport = null, document }) {
   const checks = [];
   const add = (name, passed, message) => checks.push({ name, passed, message });
 
-  // 1. Readable at all? If not, nothing else can be checked.
+  // Readable at all? If not, nothing can be checked.
   if (!document?.readable) {
     add('document_readable', false, UNREADABLE[document?.problem] ?? 'We couldn’t read your document. Upload a clear photo, screenshot or PDF of your ticket.');
     return { passed: false, checks, flight: null, extraction: { status: 'unreadable', problem: document?.problem ?? 'unknown' } };
   }
 
-  // An image OCR could only partly read: say so where something wasn't found
+  // An image OCR could only partly read: say so with anything not found or not matching
   const hardToRead = /ocr/.test(document.source ?? '') && document.confidence != null && document.confidence < LOW_OCR_CONFIDENCE;
   const readHint = hardToRead ? ' Parts of this image were hard to read - the e-ticket PDF or a sharper, straight-on screenshot usually works better.' : '';
+  const clearer = `Upload a clearer photo, screenshot or PDF of your ticket.${readHint}`;
 
-  const entered = parseFlightNumber(flightNumber);
-  const facts = analyzeTicket(document, { travelDate, passengerName, airport, flightNumber: entered?.airline ? entered.normalized : null });
+  const parsed = parseFlightNumber(flightNumber);
+  const facts = analyzeTicket(document, { travelDate, passengerName, airport, flightNumber: parsed?.normalized ?? null });
   add(
     'document_readable',
     true,
     facts.boardingPassBarcode ? 'Boarding-pass barcode and text read from your document.' : 'Text read from your document.',
   );
 
-  // 2. Does it look like a boarding pass / e-ticket at all? If not, stop here:
-  //    flight numbers or dates "found" in a random photo would only confuse.
-  if (facts.ticketTerms < 2) {
-    add('ticket_document', false, `This doesn’t look like a boarding pass or e-ticket. Upload your airline ticket, not another photo or document.${readHint}`);
-    return { passed: false, checks, flight: null, extraction: extractionFacts(document, facts, entered?.airline ? entered.normalized : null) };
-  }
-  add('ticket_document', true, 'The document looks like a boarding pass or e-ticket.');
-
-  // 3. Entered flight number: valid, a known airline, matches the airline entered
-  const parsed = parseFlightNumber(flightNumber);
+  // 1. Flight number
   if (!parsed) {
     add('flight_number', false, `"${flightNumber}" is not a valid flight number.`);
-  } else if (!parsed.airline) {
-    add('airline_code', false, `We can't check flights with airline code ${parsed.code} yet. Please check the flight number on your ticket.`);
-  } else if (!nameMatchesAirline(airline, parsed.airline)) {
-    add('airline_code', false, `${parsed.normalized} is operated by ${parsed.airline.name}, but the airline entered is "${airline}".`);
+  } else if (facts.flightMatched) {
+    add('document_flight_number', true, `Flight ${showFlight(parsed.normalized)} appears on your document.`);
+  } else if (facts.flightUncertain) {
+    add(
+      'document_flight_number',
+      false,
+      `We couldn’t read the flight number on your document with confidence - marks or blur make it read in more than one way. ${clearer}`,
+    );
+  } else if (facts.flightNumbers.length) {
+    add(
+      'document_flight_number',
+      false,
+      `Your document shows flight ${facts.flightNumbers.map(showFlight).join(', ')}, not ${showFlight(parsed.normalized)}. Check the flight number.${readHint}`,
+    );
   } else {
-    add('airline_code', true, `${parsed.normalized} is operated by ${parsed.airline.name}.`);
+    add('document_flight_number', false, `We couldn’t find a flight number on your document. ${clearer}`);
   }
 
-  // 4. The same flight number on the document
-  if (parsed?.airline) {
-    if (facts.flightMatched) {
-      add('document_flight_number', true, `Flight ${showFlight(parsed.normalized)} appears on your document.`);
-    } else if (facts.flightNumbers.length) {
-      add(
-        'document_flight_number',
-        false,
-        `Your document shows flight ${facts.flightNumbers.map(showFlight).join(', ')}, not ${showFlight(parsed.normalized)}. Check the flight number.`,
-      );
-    } else {
-      add('document_flight_number', false, `We couldn’t find a flight number on your document. Upload a clearer copy of your ticket.${readHint}`);
-    }
-  }
-
-  // 5. The trip's date (or the day before: an overnight flight's departure date)
+  // 2. Travel date (or the day before: an overnight flight's departure date)
   if (facts.dates.some((d) => facts.acceptedDates.includes(d))) {
     add('document_date', true, `Your travel date (${formatDate(travelDate)}) appears on your document.`);
   } else if (facts.dates.length) {
     add(
       'document_date',
       false,
-      `Your document shows ${facts.dates.map(formatDate).join(', ')}, but your trip is on ${formatDate(travelDate)}. Check the travel date.`,
+      `Your document shows ${facts.dates.map(formatDate).join(', ')}, but your trip is on ${formatDate(travelDate)}. Check the travel date.${readHint}`,
     );
   } else {
-    add('document_date', false, `We couldn’t find your travel date on your document. Upload a clearer copy of your ticket.${readHint}`);
+    add('document_date', false, `We couldn’t find your travel date on your document. ${clearer}`);
   }
 
-  // 6. A flight arriving at the trip's airport (either Mumbai airport for a
-  //    pickup away from the airport)
-  const tripAirport = airportByCode(airport);
-  const airportLabel = tripAirport?.shortName ?? 'Mumbai or Navi Mumbai Airport';
-  // The direction counts whenever the document shows it (barcode or a printed
-  // route): a ticket for a flight LEAVING Mumbai doesn't verify an arrival.
-  if (facts.airportIsOrigin) {
-    add(
-      'document_destination',
-      false,
-      `Your ${facts.boardingPassBarcode ? 'boarding pass' : 'ticket'} is for a flight leaving ${tripAirport?.city ?? 'Mumbai'}. FlyPool needs your flight arriving there.`,
-    );
-  } else if (!facts.airportFound && facts.otherAirport && tripAirport) {
-    add(
-      'document_destination',
-      false,
-      `Your ticket is for ${airportByCode(facts.otherAirport).shortName}, but your trip is from ${tripAirport.shortName}. Check the airport in your trip details.`,
-    );
-  } else {
-    add(
-      'document_destination',
-      facts.airportFound,
-      facts.airportFound
-        ? `${airportByCode(facts.arrivalAirport)?.shortName ?? airportLabel} appears on your document.`
-        : `We couldn’t find ${airportLabel} on your document. FlyPool is for flights arriving there.`,
-    );
-  }
-
-  // 7. The account holder's name, compared with the document's PASSENGER NAME
+  // 3. The account holder's name, compared with the document's PASSENGER NAME
   //    only (passengerName.js) - never with the rest of the text. The name read
   //    off the document is never shown, stored or logged.
   let nameMessage = 'The passenger name on your document matches your FlyPool account.';
   if (!facts.nameMatched) {
     nameMessage = facts.nameFieldFound
-      ? 'The passenger name on your document doesn’t match the name on your FlyPool account. The ticket must be in your full name, as on your account.'
-      : `We couldn’t find the passenger name on your document. Upload a ticket or boarding pass that clearly shows the passenger’s name.${readHint}`;
+      ? `The passenger name on your document doesn’t match the name on your FlyPool account. The ticket must be in your full name, as on your account.${readHint}`
+      : `We couldn’t find the passenger name on your document. ${clearer}`;
   }
   add('passenger_name', facts.nameMatched, nameMessage);
 
-  // 8. Not in the past
+  // A trip rule, not a ticket comparison: a trip whose date has passed can't be verified
   add('flight_date', travelDate >= today, travelDate >= today ? 'Flight date is today or later.' : 'The flight date has already passed.');
 
   return {
     passed: checks.every((c) => c.passed),
     checks,
+    // airline: from the flight code, or as typed for a code FlyPool doesn't know.
     // arrivalAirport: the Mumbai airport (BOM / NMI) the document shows the flight arriving at, or null
-    flight: parsed?.airline ? { airline: parsed.airline.name, flightNumber: parsed.normalized, arrivalAirport: facts.arrivalAirport } : null,
-    extraction: extractionFacts(document, facts, entered?.airline ? entered.normalized : null),
+    flight: parsed
+      ? { airline: parsed.airline?.name ?? (String(airline ?? '').trim() || null), flightNumber: parsed.normalized, arrivalAirport: facts.arrivalAirport }
+      : null,
+    extraction: extractionFacts(document, facts, parsed?.normalized ?? null),
   };
 }
 
@@ -228,7 +203,7 @@ export function demoVerifier({ airline, flightNumber, travelDate, today, passeng
 //   fileAccepted          a real JPG/PNG/WebP/PDF within the size limit
 //   documentReadable      decoded, not blank, text or a barcode could be read
 //   detailsExtracted      the essential flight details were found on it
-//                         (flight number, date and arrival airport)
+//                         (flight number and date)
 //   detailsMatched        they agree with the trip and the passenger
 //   authenticityConfirmed a TRUSTED source (airline / booking system) confirmed
 //                         the booking. Never true in demo mode: reading a
@@ -241,7 +216,7 @@ export function verificationLevels(method, result) {
     levels: {
       fileAccepted: true, // anything that reaches a verifier passed inspectDocument
       documentReadable: extraction.status === 'read',
-      detailsExtracted: Boolean(details.flightNumber && details.date && (details.arrivalAirport || extraction.airportFound)),
+      detailsExtracted: Boolean(details.flightNumber && details.date),
       detailsMatched: result.passed === true,
       authenticityConfirmed: confirmed,
     },

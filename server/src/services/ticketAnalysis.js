@@ -75,10 +75,15 @@ function nearestYear(month, day, travelDate) {
     .sort((a, b) => Math.abs(Date.parse(`${a}T00:00:00Z`) - target) - Math.abs(Date.parse(`${b}T00:00:00Z`) - target))[0];
 }
 
+// OCR reads some digits as look-alike letters ("2O27", "l5 Jan"). Only inside
+// a number - a run of digits and O / I / L with at least one real digit - is
+// O read as 0 and I / L as 1; words, seat numbers ("14C") and codes ("6E") are untouched.
+const digitLookAlikes = (t) => t.replace(/\b[0-9OIL]*\d[0-9OIL]*\b/g, (n) => n.replace(/O/g, '0').replace(/[IL]/g, '1'));
+
 // Every date written on the document, as "YYYY-MM-DD". Numeric dates are read
 // day first (Indian format) unless they start with the year.
 export function findDates(text, travelDate) {
-  const t = normalizeText(text);
+  const t = digitLookAlikes(normalizeText(text));
   const found = new Set();
   const add = (d) => d && found.add(d);
   let m;
@@ -87,9 +92,9 @@ export function findDates(text, travelDate) {
   for (m of t.matchAll(/\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/g)) add(isoDate(Number(m[1]), Number(m[2]), Number(m[3])));
   // 20/12/2026, 20-12-26, 20.12.2026
   for (m of t.matchAll(/\b(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2}|\d{2})\b/g)) add(isoDate(fullYear(m[3]), Number(m[2]), Number(m[1])));
-  // 20 Dec 2026, 20-Dec-26, 20DEC26, 20 December, 2026
+  // 20 Dec 2026, 20-Dec-26, 20DEC26, 20 December, 2026, 20.Dec.2026, 20/Dec/2026
   // (a 2-digit "year" followed by ":" is a time, e.g. "20 DEC 10:00")
-  for (m of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:ST|ND|RD|TH)?[\\s-]?${MONTH_NAMES}(?![A-Z])(?:[\\s,-]*(20\\d{2}|\\d{2})(?![\\d:]))?`, 'g'))) {
+  for (m of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:ST|ND|RD|TH)?[\\s./-]?${MONTH_NAMES}(?![A-Z])(?:[\\s,./-]*(20\\d{2}|\\d{2})(?![\\d:]))?`, 'g'))) {
     add(m[3] ? isoDate(fullYear(m[3]), monthNumber(m[2]), Number(m[1])) : nearestYear(monthNumber(m[2]), Number(m[1]), travelDate));
   }
   // Dec 20, 2026 / December 20 2026
@@ -109,7 +114,8 @@ export function findFlightNumbers(text) {
   const found = new Set();
   for (const m of t.matchAll(/\b([A-Z][A-Z0-9]|[0-9][A-Z]|[A-Z]{3})[\s-]?(\d{1,4}[A-Z]?)\b/g)) {
     const parsed = parseFlightNumber(`${m[1]}${m[2]}`);
-    if (parsed?.airline) found.add(parsed.normalized);
+    // No flight is numbered 0 - "ET 0" is OCR noise (a photo, a stray mark)
+    if (parsed?.airline && parsed.number !== '0') found.add(parsed.normalized);
   }
   return [...found].sort();
 }
@@ -189,17 +195,48 @@ const dayBefore = (iso) => {
   return d.toISOString().slice(0, 10);
 };
 
+const oneCharApart = (a, b) => a.length === b.length && [...a].filter((c, i) => c !== b[i]).length === 1;
+
+// OCR read the image several ways (variants - pen marks, tilt, blur). If one
+// reading shows the entered flight number but another, at least as confident,
+// shows a number ONE character different (and not the entered one), a mark or
+// blur makes that digit ambiguous: the reading can't be trusted either way.
+function flightReadingsDisagree(variants, wanted) {
+  const readings = variants.map((v) => {
+    const numbers = findFlightNumbers(v.text);
+    return {
+      confidence: v.confidence ?? 0,
+      shows: numbers.includes(wanted) || showsFlightNumber(v.text, wanted),
+      nearMiss: numbers.some((n) => oneCharApart(n, wanted)),
+    };
+  });
+  const showing = readings.filter((r) => r.shows);
+  return readings.some((r) => r.nearMiss && !r.shows && showing.every((s) => r.confidence >= s.confidence));
+}
+
 // Everything the checks need, from the document's text and barcodes.
 // travelDate is the trip's (arrival) date in Mumbai; a ticket may show the
 // departure date, which for an overnight flight is the day before.
 // airport: the trip's airport code ("BOM" / "NMI"), or null to accept either.
-export function analyzeTicket({ text = '', barcodes = [] }, { travelDate, passengerName, flightNumber = null, airport = null }) {
+// variants: each OCR pass separately ({ text, confidence }), when an image was
+// read more than one way - text is all of them together.
+export function analyzeTicket({ text = '', barcodes = [], variants = [] }, { travelDate, passengerName, flightNumber = null, airport = null }) {
   const passes = barcodes.map((b) => parseBoardingPassBarcode(b, travelDate)).filter(Boolean);
   const wanted = airport ? [airport] : KNOWN_AIRPORTS;
   // Only the passenger-name field (barcode or labelled printed name) - never the whole document
   const passenger = checkPassengerName({ text, passes }, passengerName);
   const flightNumbers = new Set(findFlightNumbers(text));
   passes.forEach((p) => p.flightNumber && flightNumbers.add(p.flightNumber));
+  // An airline code FlyPool doesn't list (findFlightNumbers only knows listed
+  // airlines): numbers printed with the ENTERED code count too, so a different
+  // number on the ticket is reported as different, not as missing
+  const entered = flightNumber ? parseFlightNumber(flightNumber) : null;
+  if (entered && !entered.airline) {
+    for (const m of normalizeText(text).matchAll(new RegExp(`\\b${entered.code}[\\s-]?(\\d{1,4}[A-Z]?)\\b`, 'g'))) {
+      const found = parseFlightNumber(`${entered.code}${m[1]}`);
+      if (found && found.number !== '0') flightNumbers.add(found.normalized);
+    }
+  }
   const dates = new Set(findDates(text, travelDate));
   const acceptedDates = [travelDate, dayBefore(travelDate)];
   passes.forEach((p) => {
@@ -217,11 +254,17 @@ export function analyzeTicket({ text = '', barcodes = [] }, { travelDate, passen
     ? [...new Set(arrivals.filter((code) => wanted.includes(code)))]
     : wanted.filter((code) => mentionsAirport(text, code));
 
+  const flightShown = Boolean(flightNumber && (flightNumbers.has(flightNumber) || showsFlightNumber(text, flightNumber)));
+  // a barcode states the flight exactly; only OCR readings can disagree
+  const flightUncertain = flightShown && !passes.some((p) => p.flightNumber === flightNumber) && variants.length > 1 && flightReadingsDisagree(variants, flightNumber);
+
   return {
     boardingPassBarcode: passes.length > 0,
     flightNumbers: [...flightNumbers].sort(),
-    // the entered flight (normalised, e.g. "6E2134") is on the document - exactly, or as OCR misread it
-    flightMatched: Boolean(flightNumber && (flightNumbers.has(flightNumber) || showsFlightNumber(text, flightNumber))),
+    // the entered flight (normalised, e.g. "6E2134") is on the document - exactly, or as OCR misread it -
+    // and no equally clear reading of the image shows a slightly different number instead
+    flightMatched: flightShown && !flightUncertain,
+    flightUncertain,
     dates: [...dates].sort(),
     acceptedDates,
     // The trip's airport (for a pickup away from the airport: either Mumbai

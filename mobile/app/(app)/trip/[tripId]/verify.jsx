@@ -271,7 +271,7 @@ export default function VerifyFlightScreen() {
     : parsed?.airline
       ? `${parsed.code} is ${parsed.airline.name}.`
       : parsed
-        ? `Airline code ${parsed.code} isn’t one we can check yet.`
+        ? `Airline code ${parsed.code} - type the airline’s name below.`
         : undefined;
 
   return (
@@ -395,8 +395,8 @@ export default function VerifyFlightScreen() {
             </View>
             <View style={styles.demo}>
               <AppText variant="caption" style={styles.demoText}>
-                Demo verification: FlyPool reads your ticket and checks that it shows your name, this flight number,
-                your travel date and Mumbai. It can’t tell whether a ticket is genuine - nothing is confirmed with the
+                Demo verification: FlyPool reads your ticket and checks that it shows your name, this flight number
+                and your travel date. It can’t tell whether a ticket is genuine - nothing is confirmed with the
                 airline.
               </AppText>
             </View>

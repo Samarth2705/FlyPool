@@ -148,16 +148,19 @@ export async function verifyFlight(tripId, userId, { airline, flightNumber, sche
 
   const { facts: documentFacts, bytes } = inspectDocument(document); // 400 if not a valid file
   requireVerificationAvailable(); // 503 if switched off - before any reading
-  // Read the document (400 if damaged; unreadable -> a failed check below)
-  const content = await readTicketDocument({ kind: documentFacts.kind, mimeType: document.mimeType, bytes });
   const user = await User.findById(userId).select('name');
+  // The three details the ticket must show - they steer the reading of hard-to-read
+  // images (pen marks, tilt, blur: alternative OCR passes until they are read)
+  const fields = { flightNumber, travelDate: trip.travelDate, passengerName: user?.name ?? '', airport: airportOfTrip(trip)?.code ?? null };
+  // Read the document (400 if damaged; unreadable -> a failed check below)
+  const content = await readTicketDocument({ kind: documentFacts.kind, mimeType: document.mimeType, bytes, fields });
   const result = await verifyFlightDetails({
     airline,
     flightNumber,
     travelDate: trip.travelDate,
     today: todayInMumbai(),
-    passengerName: user?.name ?? '',
-    airport: airportOfTrip(trip)?.code ?? null,
+    passengerName: fields.passengerName,
+    airport: fields.airport,
     document: content,
   });
 

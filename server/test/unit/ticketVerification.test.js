@@ -54,11 +54,11 @@ test('2. a white / blank (or single-colour) image is not approved', async () => 
   }
 });
 
-test('3. an unrelated photograph is not approved', async () => {
+test('3. an unrelated photograph is not approved: none of the three details can be read, so it asks for a clearer ticket', async () => {
   const r = await verifyUpload(await T.photoImage(), 'image/jpeg');
   assert.equal(r.passed, false);
-  assert.deepEqual(failedChecks(r), ['ticket_document']);
-  assert.match(r.checks.at(-1).message, /doesn’t look like a boarding pass or e-ticket/);
+  assert.deepEqual(failedChecks(r), ['document_flight_number', 'document_date', 'passenger_name']);
+  for (const c of r.checks.filter((x) => !x.passed)) assert.match(c.message, /couldn’t find .* Upload a clearer photo, screenshot or PDF of your ticket/, c.name);
 });
 
 test('4. a corrupted image is refused as an invalid document', async () => {
@@ -91,7 +91,7 @@ test('6. a document with random text is not approved (PDF and image)', async () 
   for (const [bytes, type] of [[T.ticketPdf(random), 'application/pdf'], [await T.ticketImage(random), 'image/png']]) {
     const r = await verifyUpload(bytes, type);
     assert.equal(r.passed, false, type);
-    assert.deepEqual(failedChecks(r), ['ticket_document'], type);
+    assert.deepEqual(failedChecks(r), ['document_flight_number', 'document_date', 'passenger_name'], type);
   }
   // Random text that merely mentions a flight number is still not a ticket
   const r = await verifyUpload(T.ticketPdf(['My notes', 'remember 6E 2134 maybe']), 'application/pdf');
@@ -157,17 +157,69 @@ test('real-world images are still read: a noisy phone photo of a printed ticket,
 
 // ---- other mismatches --------------------------------------------------------------
 
-test('a ticket in someone else’s name, or not to Mumbai, is rejected', async () => {
+test('ONLY passenger name, flight number and travel date are compared - airline name, airports, terminal, times, seat, gate and PNR never refuse a ticket', async () => {
   const otherName = await verifyUpload(T.ticketPdf(lines({ name: 'MR JOHN SMITH' })), 'application/pdf');
   assert.deepEqual(failedChecks(otherName), ['passenger_name']);
-  const notMumbai = await verifyUpload(T.ticketPdf(lines({ to: 'BLR Bengaluru' })), 'application/pdf');
-  assert.deepEqual(failedChecks(notMumbai), ['document_destination']);
-  // A boarding pass for the flight LEAVING Mumbai is not the arrival
+
+  // Everything else on the ticket differs from the trip: another airline printed and typed,
+  // another route, terminal, times, seat, gate and PNR - accepted, because the three details match
+  const different = T.ticketPdf([
+    ...lines({ airline: 'Air India', from: 'BLR Bengaluru', to: 'GOI Goa' }),
+    'Terminal 3   Gate 42   Seat 1A   PNR QQ9Z8Y',
+    'Departure 23:55   Arrival 02:10   Boarding 23:15',
+  ]);
+  const r = await verifyUpload(different, 'application/pdf', { ...TRIP, airline: 'SpiceJet', airport: 'NMI' });
+  assert.equal(r.passed, true, JSON.stringify(failedChecks(r)));
+  assert.deepEqual(r.checks.map((c) => c.name), ['document_readable', 'document_flight_number', 'document_date', 'passenger_name', 'flight_date']);
+  assert.equal(r.flight.airline, 'IndiGo'); // the flight code decides the airline, not what was typed
+
+  // A boarding pass for the flight LEAVING Mumbai is accepted too (direction isn't compared)
   const leaving = await verifyUpload(
     await T.ticketImage(['IndiGo BOARDING PASS'], { barcodeText: T.bcbp({ surname: 'VERMA', given: 'ASHA MS', from: 'BOM', to: 'DEL' }) }),
     'image/png',
+    { ...TRIP, airport: 'BOM' },
   );
-  assert.deepEqual(failedChecks(leaving), ['document_destination']);
+  assert.equal(leaving.passed, true, JSON.stringify(failedChecks(leaving)));
+});
+
+test('each of the three details: matching passes, a real difference is refused, unreadable asks for a clearer copy', async () => {
+  for (const [label, ticket, check, message] of [
+    ['flight number differs', lines({ flightNumber: '6E 5321' }), 'document_flight_number', /shows flight 6E 5321, not 6E 2134\. Check the flight number\./],
+    ['flight number missing', lines({ flightNumber: null }), 'document_flight_number', /couldn’t find a flight number on your document\. Upload a clearer photo, screenshot or PDF/],
+    ['date differs', lines({ date: '2026-12-27' }), 'document_date', /shows 27 Dec 2026, but your trip is on 20 Dec 2026\. Check the travel date\./],
+    ['date missing', lines({ date: null }), 'document_date', /couldn’t find your travel date on your document\. Upload a clearer photo, screenshot or PDF/],
+    ['name differs', lines({ name: 'MR JOHN SMITH' }), 'passenger_name', /doesn’t match the name on your FlyPool account/],
+    ['name missing', lines({ name: null }), 'passenger_name', /couldn’t find the passenger name on your document\. Upload a clearer photo, screenshot or PDF/],
+  ]) {
+    const r = await verifyUpload(T.ticketPdf(ticket), 'application/pdf');
+    assert.equal(r.passed, false, label);
+    assert.deepEqual(failedChecks(r), [check], label); // only that detail - nothing unrelated
+    assert.match(r.checks.find((c) => !c.passed).message, message, label);
+  }
+  assert.equal((await verifyUpload(T.ticketPdf(lines()), 'application/pdf')).passed, true);
+});
+
+test('OCR and formatting variations of the three details are tolerated (end to end)', async () => {
+  for (const [label, ticket] of [
+    ['lower case, extra spaces, hyphen', ['indigo e-ticket', 'passenger:   asha    verma', 'flight:  6e-2134', 'date: 20 dec 2026']],
+    ['no space, dots in the date', ['IndiGo boarding pass', 'Passenger Name: VERMA/ASHA MS', 'Flight 6E2134', 'Date 20.Dec.2026']],
+    ['ICAO airline code, slashes in the date', ['IndiGo', 'Passenger: Ms Asha Verma', 'Flight: IGO 2134', 'Date: 20/DEC/2026']],
+    ['OCR look-alikes in the date and flight', ['IndiGo', 'Passenger: ASHA VERMA', 'Flight: 6£ 2l34', 'Date: 2O Dec 2O26']],
+    ['day-first numeric date', ['IndiGo', 'Passenger: ASHA VERMA', 'Flight: 6E 2134', 'Date: 20/12/2026']],
+  ]) {
+    const r = await verifyUpload(T.ticketPdf(ticket), 'application/pdf');
+    assert.equal(r.passed, true, `${label}: ${JSON.stringify(r.checks.filter((c) => !c.passed))}`);
+  }
+});
+
+test('an airline code FlyPool doesn’t list is still checked against the ticket (not refused for the code)', async () => {
+  const trip = { ...TRIP, airline: 'Zed Air', flightNumber: 'ZZ 999' };
+  const ok = await verifyUpload(T.ticketPdf(lines({ airline: 'Zed Air', flightNumber: 'ZZ 999' })), 'application/pdf', trip);
+  assert.equal(ok.passed, true, JSON.stringify(failedChecks(ok)));
+  assert.deepEqual(ok.flight, { airline: 'Zed Air', flightNumber: 'ZZ999', arrivalAirport: 'BOM' }); // the typed airline is stored
+  const other = await verifyUpload(T.ticketPdf(lines({ airline: 'Zed Air', flightNumber: 'ZZ 998' })), 'application/pdf', trip);
+  assert.deepEqual(failedChecks(other), ['document_flight_number']);
+  assert.match(other.checks.find((c) => !c.passed).message, /shows flight ZZ 998, not ZZ 999/); // a difference, not "missing"
 });
 
 // Phase 3B: the passenger name is compared with the PASSENGER-NAME FIELD only,
@@ -220,53 +272,36 @@ test('passenger name, end to end: only the full name in the passenger field pass
   for (const r of [elsewhere, noField, otherBarcode]) assert.equal(/RAHUL|SHARMA/i.test(JSON.stringify(r)), false);
 });
 
-test('arrival airport: a printed route must ARRIVE at the airport (not just mention it); which airport is recorded', async () => {
+test('arrival airport is only RECORDED (never a reason to refuse): the airport the ticket shows the flight arriving at, else null', async () => {
   const pdf = (from, to, extra = []) => T.ticketPdf([...lines({ from, to }), ...extra]);
-  const destination = (r) => r.checks.find((c) => c.name === 'document_destination');
   const BOM_TRIP = { ...TRIP, airport: 'BOM' };
   const NMI_TRIP = { ...TRIP, airport: 'NMI' };
   const AWAY = { ...TRIP, airport: null }; // pickup away from the airport: either Mumbai airport
 
-  // Text-only tickets (no barcode) for a flight LEAVING the airport are refused
-  for (const [trip, from, city] of [[BOM_TRIP, 'BOM Mumbai T2', 'Mumbai'], [NMI_TRIP, 'NMI Navi Mumbai', 'Navi Mumbai'], [AWAY, 'BOM Mumbai T2', 'Mumbai']]) {
-    const r = await verifyUpload(pdf(from, 'DEL Delhi'), 'application/pdf', trip);
-    assert.deepEqual(failedChecks(r), ['document_destination'], `${trip.airport} trip, ticket leaving ${from}`);
-    assert.equal(destination(r).message, `Your ticket is for a flight leaving ${city}. FlyPool needs your flight arriving there.`);
-    assert.equal(r.flight.arrivalAirport, null);
+  for (const [trip, from, to, recorded] of [
+    [BOM_TRIP, 'DEL Delhi', 'BOM Mumbai T2', 'BOM'],
+    [NMI_TRIP, 'DEL Delhi', 'NMI Navi Mumbai T1', 'NMI'],
+    [AWAY, 'DEL Delhi', 'NMI Navi Mumbai T1', 'NMI'],
+    [BOM_TRIP, 'BOM Mumbai T2', 'DEL Delhi', null], // leaving Mumbai
+    [BOM_TRIP, 'DEL Delhi', 'NMI Navi Mumbai T1', null], // the other Mumbai airport
+    [AWAY, 'DEL Delhi', 'GOI Goa', null], // not Mumbai at all
+  ]) {
+    const r = await verifyUpload(pdf(from, to), 'application/pdf', trip);
+    assert.equal(r.passed, true, `${trip.airport} trip, ${from} -> ${to}: ${JSON.stringify(failedChecks(r))}`);
+    assert.equal(r.flight.arrivalAirport, recorded, `${from} -> ${to}`);
   }
-  // "DEL -> BOM" on one line counts as a route too
-  assert.deepEqual(failedChecks(await verifyUpload(pdf(null, null, ['BOM -> DEL']), 'application/pdf', BOM_TRIP)), ['document_destination']);
-
-  // Arriving there: accepted, and the airport recorded
-  for (const [trip, to, code] of [[BOM_TRIP, 'BOM Mumbai T2', 'BOM'], [NMI_TRIP, 'NMI Navi Mumbai T1', 'NMI'], [AWAY, 'NMI Navi Mumbai T1', 'NMI'], [AWAY, 'BOM Mumbai T1', 'BOM']]) {
-    const r = await verifyUpload(pdf('DEL Delhi', to), 'application/pdf', trip);
-    assert.equal(r.passed, true, `${trip.airport} trip, ticket to ${to}: ${JSON.stringify(failedChecks(r))}`);
-    assert.equal(r.flight.arrivalAirport, code);
-  }
-  // Pickup away from the airport: the message names the airport the ticket shows
-  assert.equal(destination(await verifyUpload(pdf('DEL Delhi', 'NMI Navi Mumbai T1'), 'application/pdf', AWAY)).message, 'Navi Mumbai Airport (NMI) appears on your document.');
-
-  // A return ticket shows both directions: the leg arriving in Mumbai counts
-  const returnTicket = await verifyUpload(pdf('DEL Delhi', 'BOM Mumbai T2', ['Return: BOM -> DEL']), 'application/pdf', BOM_TRIP);
-  assert.equal(returnTicket.passed, true, JSON.stringify(failedChecks(returnTicket)));
-  assert.equal(returnTicket.flight.arrivalAirport, 'BOM');
-
-  // The other Mumbai airport, or not Mumbai at all, are still refused
-  assert.match(destination(await verifyUpload(pdf('DEL Delhi', 'NMI Navi Mumbai'), 'application/pdf', BOM_TRIP)).message, /Your ticket is for Navi Mumbai Airport \(NMI\), but your trip is from Mumbai Airport \(BOM\)/);
-  assert.deepEqual(failedChecks(await verifyUpload(pdf('DEL Delhi', 'GOI Goa'), 'application/pdf', AWAY)), ['document_destination']);
-
-  // No route printed at all: the airport's name is still enough (direction unknown), as before
-  const noRoute = await verifyUpload(T.ticketPdf([...lines({ from: null, to: null }), 'Arriving Mumbai T2']), 'application/pdf', BOM_TRIP);
-  assert.equal(noRoute.passed, true, JSON.stringify(failedChecks(noRoute)));
-  // ... and for a pickup away from the airport, if both airports are named, which one stays unknown
+  // A return ticket shows both directions: the leg arriving in Mumbai is recorded
+  assert.equal((await verifyUpload(pdf('DEL Delhi', 'BOM Mumbai T2', ['Return: BOM -> DEL']), 'application/pdf', BOM_TRIP)).flight.arrivalAirport, 'BOM');
+  // Both Mumbai airports named without a route: which one stays unknown (null, never assumed)
   const both = await verifyUpload(T.ticketPdf([...lines({ from: null, to: null }), 'Mumbai T2 / Navi Mumbai lounge offer']), 'application/pdf', AWAY);
-  assert.equal(both.passed, true, JSON.stringify(failedChecks(both)));
+  assert.equal(both.passed, true);
   assert.equal(both.flight.arrivalAirport, null);
 });
 
-test('the entered details must still be consistent: airline name and past dates', async () => {
-  const wrongAirline = await verifyUpload(T.ticketPdf(lines()), 'application/pdf', { ...TRIP, airline: 'Air India' });
-  assert.deepEqual(failedChecks(wrongAirline), ['airline_code']);
+test('the airline name typed is not compared; a trip date in the past is still refused (a trip rule, not a ticket check)', async () => {
+  const otherAirline = await verifyUpload(T.ticketPdf(lines()), 'application/pdf', { ...TRIP, airline: 'Air India' });
+  assert.equal(otherAirline.passed, true, JSON.stringify(failedChecks(otherAirline)));
+  assert.equal(otherAirline.flight.airline, 'IndiGo');
   const past = await verifyUpload(T.ticketPdf(lines({ date: '2026-11-01' })), 'application/pdf', { ...TRIP, travelDate: '2026-11-01' });
   assert.deepEqual(failedChecks(past), ['flight_date']);
 });
@@ -297,9 +332,19 @@ test('dates are read in the formats tickets use', () => {
     '20/12/2026': '2026-12-20',
     '2026-12-20': '2026-12-20',
     '20 DEC 10:00': '2026-12-20', // no year: the one nearest the trip; "10" is a time, not 2010
+    '20.Dec.2026': '2026-12-20',
+    '20/DEC/2026': '2026-12-20',
+    'date: 20 dec 2026': '2026-12-20',
+    '20th December 2026': '2026-12-20',
+    // OCR reading digits as letters inside a number
+    '2O Dec 2O26': '2026-12-20',
+    '2O/l2/2O26': '2026-12-20',
+    '2026-l2-2O': '2026-12-20',
   };
   for (const [text, iso] of Object.entries(cases)) assert.deepEqual(findDates(text, '2026-12-20'), [iso], text);
   assert.deepEqual(findDates('31/02/2026 Seat 14C PNR X7K2QZ', '2026-12-20'), []); // not real dates
+  // Look-alike fixing never touches words, seats or codes
+  assert.deepEqual(findDates('OIL LOO Seat 14C Gate 6E Flight AI 101 IL 10', '2026-12-20'), []);
 });
 
 test('OCR look-alikes: "AI 101" read as "Al 101" still matches; other numbers do not', async () => {
@@ -374,8 +419,10 @@ test('five separate levels: file accepted, readable, details extracted, details 
   assert.deepEqual(await levelsOf(T.ticketPdf(lines({ flightNumber: null })), 'application/pdf'), L(true, true, false, false)); // missing flight number
   assert.deepEqual(await levelsOf(T.ticketPdf(lines({ flightNumber: '6E 5321' })), 'application/pdf'), L(true, true, true, false)); // other flight
   assert.deepEqual(await levelsOf(T.ticketPdf(lines({ date: '2026-12-27' })), 'application/pdf'), L(true, true, true, false)); // other date
-  // a Navi Mumbai ticket for a Mumbai Airport (BOM) trip
-  assert.deepEqual(await levelsOf(T.ticketPdf(lines({ to: 'NMI Navi Mumbai T1' })), 'application/pdf', { ...TRIP, airport: 'BOM' }), L(true, true, true, false));
+  // the other name on the ticket
+  assert.deepEqual(await levelsOf(T.ticketPdf(lines({ name: 'MR JOHN SMITH' })), 'application/pdf'), L(true, true, true, false));
+  // a Navi Mumbai ticket for a Mumbai Airport (BOM) trip: airports aren't compared
+  assert.deepEqual(await levelsOf(T.ticketPdf(lines({ to: 'NMI Navi Mumbai T1' })), 'application/pdf', { ...TRIP, airport: 'BOM' }), L(true, true, true, true));
   // Readable, extracted and matching - but NOT authenticated: demo mode reads documents, it can't confirm a booking
   const demo = verificationLevels('demo', await verifyUpload(T.ticketPdf(lines()), 'application/pdf'));
   assert.deepEqual(demo.levels, L(true, true, true, true));
@@ -458,6 +505,8 @@ test('flight numbers with and without a space; OCR reading the "E" of "6E" as "�
   // A price is never turned into a flight number, and other numbers still don't match
   assert.deepEqual(findFlightNumbers('Fare £120 · Flight 6E 9100'), ['6E9100']);
   assert.equal(showsFlightNumber('IndiGo 6£9101', '6E9100'), false);
+  // No flight is numbered 0: OCR noise on a photo ("ET 0") is not a flight number
+  assert.deepEqual(findFlightNumbers('ET 0 ~ AI 00 · 6E 0000'), []);
 });
 
 test('an image that was hard to read says so in the "couldn’t find" messages', () => {
