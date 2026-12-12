@@ -369,7 +369,9 @@ test('flight numbers, names and boarding-pass barcodes are read', () => {
   // Names: only the passenger-name field counts (full cases: passengerName.test.js)
   assert.equal(checkPassengerName({ text: 'Passenger: VERMA/ASHA MS' }, 'Asha Verma').matched, true);
   assert.equal(checkPassengerName({ text: 'Passenger: SMITH/JOHN MR' }, 'Asha Verma').matched, false);
-  assert.equal(checkPassengerName({ text: 'VERMA/ASHA MS' }, 'Asha Verma').matched, false); // no passenger field
+  // No label, but the SURNAME/GIVEN form boarding passes print is itself the name field
+  assert.equal(checkPassengerName({ text: 'VERMA/ASHA MS' }, 'Asha Verma').matched, true);
+  assert.equal(checkPassengerName({ text: 'Thank you Asha Verma for flying' }, 'Asha Verma').matched, false); // free text is not
   const pass = parseBoardingPassBarcode(T.bcbp({ surname: 'VERMA', given: 'ASHA MS' }), '2026-12-20');
   assert.equal(pass.passengerName, 'VERMA/ASHA MS');
   assert.equal(pass.nameMayBeTruncated, false);
@@ -507,6 +509,11 @@ test('flight numbers with and without a space; OCR reading the "E" of "6E" as "�
   assert.equal(showsFlightNumber('IndiGo 6£9101', '6E9100'), false);
   // No flight is numbered 0: OCR noise on a photo ("ET 0") is not a flight number
   assert.deepEqual(findFlightNumbers('ET 0 ~ AI 00 · 6E 0000'), []);
+  // Look-alikes in a photo: "GE5421" and "6E 5S38" are listed as the flights they show,
+  // but words, seats and gates never become flight numbers
+  assert.deepEqual(findFlightNumbers('Flight GE5421'), ['6E5421']);
+  assert.deepEqual(findFlightNumbers('Flight 6E 5S38'), ['6E5538']);
+  assert.deepEqual(findFlightNumbers('6E BOSS · SEAT 20B · GATE 2A · PAGE 12'), []);
 });
 
 test('an image that was hard to read says so in the "couldn’t find" messages', () => {

@@ -172,3 +172,17 @@ test('a label printed above the name, read by OCR as one line ("PASSENGER SAMART
   // ... and the name must still match the account in full
   assert.equal(matches('Samarth Sharma', 'PASSENGER SAMARTH VERMA'), false);
 });
+
+test('a boarding pass prints the name with no label, as SURNAME/GIVEN/TITLE: read and matched strictly', () => {
+  // As printed, and as OCR reads it (spaces round the slashes, other fields on the same line)
+  for (const line of ['VERMA/ASHA/MS', 'VERMA/ASHA MS', 'VERMA /ASHA /MS PNR: X7K2QZ Seq: 0055', 'Verma/Asha/Ms']) {
+    assert.equal(matches('Asha Verma', ticket(null, [line])), true, line);
+  }
+  assert.equal(matches('Mary-Ann D’Souza', ticket(null, ['DSOUZA/MARYANN/MRS'])), true);
+  // Still the whole name: someone else, or only a shared surname, never matches
+  assert.deepEqual(checkPassengerName({ text: ticket(null, ['SHARMA/RAHUL/MR']) }, 'Asha Verma'), { found: true, matched: false });
+  assert.equal(matches('Asha Verma', ticket(null, ['VERMA/RAHUL/MR'])), false);
+  assert.equal(matches('Asha Verma', ticket(null, ['VERMA/ASHA/MS', 'SHARMA/RAHUL/MR'])), true); // each passenger on their own line
+  // Not names: a route, AM/PM, N/A, a fare
+  for (const line of ['DEL/BOM', 'From: DEL/BOM 6E 2134', 'AM/PM', 'N/A', 'Fare 120/150']) assert.deepEqual(findPassengerNames(line), [], line);
+});

@@ -92,9 +92,8 @@ export function estimateSkew(grey, width, height) {
   return Math.abs(best) < 0.5 ? 0 : best;
 }
 
-// Black text on white, judged against the brightness AROUND each pixel
-// (shadows, uneven lighting and faint marks don't turn into black blobs).
-export function adaptiveThreshold(grey, width, height, { windowFraction = 1 / 32, darker = 0.15 } = {}) {
+// Summed-area table: the total brightness of any rectangle in O(1)
+function integralImage(grey, width, height) {
   const integral = new Float64Array((width + 1) * (height + 1));
   for (let y = 0; y < height; y += 1) {
     let rowSum = 0;
@@ -103,8 +102,13 @@ export function adaptiveThreshold(grey, width, height, { windowFraction = 1 / 32
       integral[(y + 1) * (width + 1) + x + 1] = integral[y * (width + 1) + x + 1] + rowSum;
     }
   }
-  const half = Math.max(8, Math.round((width * windowFraction) / 2));
-  const out = Buffer.alloc(width * height);
+  return integral;
+}
+
+// Calls visit(p, total, area) for every pixel with the brightness total of the
+// square window (half-size `half`) around it
+function forEachWindow(grey, width, height, half, visit) {
+  const integral = integralImage(grey, width, height);
   for (let y = 0; y < height; y += 1) {
     const y1 = Math.max(0, y - half);
     const y2 = Math.min(height - 1, y + half);
@@ -114,9 +118,33 @@ export function adaptiveThreshold(grey, width, height, { windowFraction = 1 / 32
       const area = (x2 - x1 + 1) * (y2 - y1 + 1);
       const total =
         integral[(y2 + 1) * (width + 1) + x2 + 1] - integral[y1 * (width + 1) + x2 + 1] - integral[(y2 + 1) * (width + 1) + x1] + integral[y1 * (width + 1) + x1];
-      out[y * width + x] = grey[y * width + x] * area < total * (1 - darker) ? 0 : 255;
+      visit(y * width + x, total, area);
     }
   }
+}
+
+// Black text on white, judged against the brightness AROUND each pixel
+// (shadows, uneven lighting and faint marks don't turn into black blobs).
+export function adaptiveThreshold(grey, width, height, { windowFraction = 1 / 32, darker = 0.15 } = {}) {
+  const half = Math.max(8, Math.round((width * windowFraction) / 2));
+  const out = Buffer.alloc(width * height);
+  forEachWindow(grey, width, height, half, (p, total, area) => {
+    out[p] = grey[p] * area < total * (1 - darker) ? 0 : 255;
+  });
+  return out;
+}
+
+// Uneven light evened out: each pixel divided by the brightness around it, so
+// the paper becomes white everywhere (shadows, a lamp's hot spot, a grey
+// card behind the text) and the print stays as dark against it as it was.
+// Replaces local histogram equalisation (CLAHE), which is many times slower
+// on a server's single CPU.
+export function flattenBackground(grey, width, height, { windowFraction = 1 / 16 } = {}) {
+  const half = Math.max(8, Math.round((width * windowFraction) / 2));
+  const out = Buffer.alloc(width * height);
+  forEachWindow(grey, width, height, half, (p, total, area) => {
+    out[p] = Math.min(255, Math.round((255 * grey[p] * area) / Math.max(total, area)));
+  });
   return out;
 }
 

@@ -6,7 +6,8 @@
 //     "SURNAME/GIVEN TITLE", the most reliable source when present;
 //   - printed text: the value after a passenger label at the start of a line
 //     ("Passenger: MS ASHA VERMA", "Name of passenger", a label alone on its
-//     line with the name(s) below it, "Surname:" + "Given name:" lines).
+//     line with the name(s) below it, "Surname:" + "Given name:" lines), or
+//     a boarding pass's unlabelled "SURNAME/GIVEN/TITLE" ("VERMA/ASHA/MS").
 // If neither is found, nothing is matched: the check fails and the passenger
 // is asked for a document that shows the name (the trip stays unverified).
 //
@@ -180,7 +181,34 @@ export function findPassengerNames(text = '') {
   const surname = labelled(SURNAME_LABEL);
   const given = labelled(GIVEN_LABEL);
   if (surname && given) add(`${given} ${surname}`);
+
+  // "VERMA/ASHA/MS" with no label: how boarding passes print the name
+  // (lines with a passenger label were read above)
+  for (const line of lines) if (!PASSENGER_LABEL.test(line)) for (const name of slashNames(line)) add(name);
   return names;
+}
+
+// The name as boarding passes print it, without a label: the airline
+// "SURNAME/GIVEN" form ("VERMA/ASHA/MS", "VERMA/ASHA MS", OCR's
+// "VERMA /ASHA /MS"). The slash form itself marks the name field. Not a
+// route ("DEL/BOM"); words before the surname that are labels are dropped,
+// and the given name stops at the next label ("... /MS PNR: X7K2QZ").
+// Returned as "GIVEN SURNAME" (titles are ignored when matching).
+const SLASH_NAME = /(?:^|[^A-Z/'-])((?:[A-Z][A-Z'-]* ){0,2}[A-Z][A-Z'-]*) ?\/ ?((?:[A-Z][A-Z'-]* ?){1,6})(?:\/ ?([A-Z]{2,4}))?(?![A-Z/])/g;
+function slashNames(line) {
+  const found = [];
+  for (const m of line.matchAll(SLASH_NAME)) {
+    const before = m[1].split(' ');
+    const lastLabel = before.findLastIndex((w) => LABEL_WORDS.has(w));
+    const surname = before.slice(lastLabel + 1).join(' ');
+    const given = nameAtStart(m[2]);
+    if (!surname || !hasNameWords(given)) continue;
+    if (![surname, given].some((part) => words(part).some((w) => w.length >= 3))) continue; // "AM/PM", "Y/N", "N/A"
+    const isAirport = (w) => /^[A-Z]{3}$/.test(w) && w in AIRPORT_CODES;
+    if (isAirport(surname) && isAirport(given)) continue; // a route, "DEL/BOM"
+    found.push(`${given} ${surname}`);
+  }
+  return found;
 }
 
 // A boarding-pass barcode's 20-character name field filled to the end may be

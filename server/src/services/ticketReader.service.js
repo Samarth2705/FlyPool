@@ -23,7 +23,7 @@ import { extractText, getDocumentProxy } from 'unpdf';
 import { AppError } from '../utils/AppError.js';
 import { env } from '../config/env.js';
 import { analyzeTicket, findAirlineName, ticketTermsIn } from './ticketAnalysis.js';
-import { adaptiveThreshold, estimateSkew, inkRemovedGrey, luminance, removeThinLines } from './ticketImagePrep.js';
+import { adaptiveThreshold, estimateSkew, flattenBackground, inkRemovedGrey, luminance, removeThinLines } from './ticketImagePrep.js';
 import { parseFlightNumber } from '../data/airlines.js';
 
 const require = createRequire(import.meta.url);
@@ -276,7 +276,9 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
   // before the deadline). Every pass's text is kept; the verifier reads them together.
   const passes = [];
   let lastPassMs = 0;
+  let cut = false; // a reading was stopped at the deadline: no more readings
   const run = async (stage, png, options) => {
+    if (cut) return;
     const image = await png;
     stillWanted();
     // Only OCR is timed and compared: the image is ready by now, so counting
@@ -287,15 +289,50 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
       return;
     }
     const t0 = performance.now();
-    const result = await ocr(image, trace, stage, options);
+    const reading = ocr(image, trace, stage, options);
+    let result = null;
+    if (passes.length && Number.isFinite(deadline)) {
+      // An extra reading can take far longer than the last one (a photo's wood
+      // or fabric background turned into noise): stop it at the deadline, so
+      // the passenger gets an answer from the readings so far instead of a
+      // timeout. (The first reading always finishes - on a slow server it
+      // may be all there is.)
+      let timer;
+      const atDeadline = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()));
+      });
+      reading.catch(() => {}); // rejects once the stopped engine shuts down
+      result = await Promise.race([reading, atDeadline]);
+      clearTimeout(timer);
+      if (!result) {
+        cut = true;
+        trace.cut = stage;
+        stopTicketReader().catch(() => {}); // the next upload starts a fresh engine
+        return;
+      }
+    } else {
+      result = await reading;
+    }
     lastPassMs = performance.now() - t0;
     passes.push({ variant: stage, ...result });
   };
   const done = () => fields && fieldsRead(passes, barcodes, fields);
+  // Is there time for another pass (before spending time preparing its image)?
+  const timeForAnother = (stages) => {
+    if (cut) return false;
+    if (performance.now() + lastPassMs * 1.3 <= deadline) return true;
+    trace.skipped = (trace.skipped ? `${trace.skipped},` : '') + stages;
+    return false;
+  };
 
-  await run('ocrFull', prepare(OCR_WIDTH));
-  if (fields && !done()) {
-    // 2. Coloured pen ink removed, straightened, local contrast, sharpened
+  const fullPng = prepare(OCR_WIDTH);
+  await run('ocrFull', fullPng);
+  // 2. The same image read as scattered text: app screens and e-ticket tables
+  //    put labels and values in columns, which a block-by-block reading mixes
+  //    up. Needs no extra image work, so it comes before the clean-ups.
+  if (fields && !done()) await run('ocrLayout', fullPng, { psm: PSM_SPARSE_TEXT });
+  if (fields && !done() && timeForAnother('ocrClean,ocrBinary,ocrSparse')) {
+    // 3. Coloured pen ink removed, straightened, uneven light evened out, sharpened
     let prepStarted = performance.now();
     let info = colour.info;
     let pixels = colour.data;
@@ -312,12 +349,14 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
     // Straightened, OCR width, one grey channel (rotating adds colour channels back)
     const straighten = (grey1) =>
       rawGrey(grey1, info.width, info.height).rotate(skew, { background: '#ffffff' }).resize({ width: OCR_WIDTH }).extractChannel(0);
-    const cleanPng = await ocrPng(straighten(inkFree).clahe({ width: 64, height: 64, maxSlope: 3 }).median(3).sharpen({ sigma: 1 }).normalise());
+    const { data: straight, info: st } = await straighten(inkFree).raw().toBuffer({ resolveWithObject: true });
+    if (st.channels !== 1) throw new Error(`expected one grey channel, got ${st.channels}`);
+    const cleanPng = await ocrPng(rawGrey(flattenBackground(straight, st.width, st.height), st.width, st.height).median(3).sharpen({ sigma: 1 }));
     trace.prepClean = since(prepStarted);
     await run('ocrClean', cleanPng);
 
-    if (!done()) {
-      // 3. Black and white by local brightness, with every mark kept (black pen
+    if (!done() && timeForAnother('ocrBinary,ocrSparse')) {
+      // 4. Black and white by local brightness, with every mark kept (black pen
       //    too), then long thin lines erased - underlines and strike-throughs
       //    go, the letter strokes they cross stay
       prepStarted = performance.now();
@@ -327,7 +366,7 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
       const bwPng = await ocrPng(rawGrey(bw, s.width, s.height));
       trace.prepBinary = since(prepStarted);
       await run('ocrBinary', bwPng);
-      // 4. The same, read as scattered text (fields between marks)
+      // 5. The same, read as scattered text (fields between marks)
       if (!done()) await run('ocrSparse', bwPng, { psm: PSM_SPARSE_TEXT });
     }
   }
@@ -338,7 +377,7 @@ async function readImage(bytes, mimeType, trace = {}, { fields = null, deadline 
     text: passes.map((p) => p.text).join('\n\n'),
     barcodes,
     // the clearest pass
-    confidence: Math.max(...passes.map((p) => p.confidence)),
+    confidence: passes.length ? Math.max(...passes.map((p) => p.confidence)) : 0,
     // each pass separately (in memory only, like the text): lets the verifier
     // notice passes that disagree about the flight number
     variants: passes.map(({ variant, text, confidence }) => ({ variant, text, confidence })),

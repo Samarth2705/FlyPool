@@ -108,12 +108,30 @@ export function findDates(text, travelDate) {
 // ("6£9100"). Only directly after a digit, so prices are never touched.
 const flightNumberText = (text) => normalizeText(text).replace(/(\d)[£€]/g, '$1E');
 
-// Flight numbers of known airlines, normalised like parseFlightNumber ("6E2134")
+// OCR look-alikes for digits ("6E 5S21", "GE 5421"), used when listing the
+// flight numbers a ticket shows
+const DIGIT_LOOK_ALIKES = { O: '0', I: '1', L: '1', S: '5', B: '8', Z: '2', G: '6' };
+
+// Flight numbers of known airlines, normalised like parseFlightNumber ("6E2134").
+// A look-alike letter counts as a digit only inside a number that has at
+// least two real digits, and in an airline code only when that makes it a
+// known airline's code ("GE" -> "6E") - so words and prices never become flights.
 export function findFlightNumbers(text) {
   const t = flightNumberText(text);
   const found = new Set();
-  for (const m of t.matchAll(/\b([A-Z][A-Z0-9]|[0-9][A-Z]|[A-Z]{3})[\s-]?(\d{1,4}[A-Z]?)\b/g)) {
-    const parsed = parseFlightNumber(`${m[1]}${m[2]}`);
+  for (const m of t.matchAll(/\b([A-Z][A-Z0-9]|[0-9][A-Z]|[A-Z]{3})[\s-]?((?=[0-9OILSBZ]*\d)[0-9OILSBZ]{1,4}[A-Z]?)\b/g)) {
+    let digits = m[2];
+    if (/[OILSBZ]/.test(digits.slice(0, 4).replace(/[A-Z]$/, ''))) {
+      const body = digits.replace(/[A-Z]$/, '');
+      if ((body.match(/\d/g) ?? []).length < 2) continue;
+      digits = body.replace(/[OILSBZ]/g, (c) => DIGIT_LOOK_ALIKES[c]) + digits.slice(body.length);
+    }
+    let parsed = parseFlightNumber(`${m[1]}${digits}`);
+    if (parsed && !parsed.airline && m[1].length === 2) {
+      const code = m[1].replace(/[OILSBZG]/g, (c) => DIGIT_LOOK_ALIKES[c]);
+      const alt = code !== m[1] ? parseFlightNumber(`${code}${digits}`) : null;
+      if (alt?.airline) parsed = alt;
+    }
     // No flight is numbered 0 - "ET 0" is OCR noise (a photo, a stray mark)
     if (parsed?.airline && parsed.number !== '0') found.add(parsed.normalized);
   }

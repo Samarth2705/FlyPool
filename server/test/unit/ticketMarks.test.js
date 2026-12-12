@@ -119,7 +119,7 @@ test('a detail that is completely covered or scribbled out is NOT approved - the
     assert.equal(r.passed, false, label);
     assert.deepEqual(failedChecks(r), ['document_flight_number'], label);
     assert.match(r.checks.find((c) => !c.passed).message, /Upload a clearer photo, screenshot or PDF of your ticket/, label);
-    assert.deepEqual(r.passes, ['ocrFull', 'ocrClean', 'ocrBinary', 'ocrSparse'], `${label}: every clean-up was tried first`);
+    assert.deepEqual(r.passes, ['ocrFull', 'ocrLayout', 'ocrClean', 'ocrBinary', 'ocrSparse'], `${label}: every reading was tried first`);
   }
 });
 
@@ -247,4 +247,30 @@ test('partly hidden text: a sticky note over other details, highlighter on the d
   assert.equal(dateCovered.passed, false);
   assert.deepEqual(failedChecks(dateCovered), ['document_date']);
   assert.match(dateCovered.checks.find((c) => !c.passed).message, /couldn’t find your travel date on your document\. Upload a clearer photo, screenshot or PDF/);
+});
+
+// ---- real-photo lessons (2026-12-12): unlabelled names, slow readings, look-alike codes ----
+
+test('a boarding pass that prints the name only as SURNAME/GIVEN/TITLE (no label) verifies', async () => {
+  const lines = ['SYNTHETIC TEST DOCUMENT', 'VERMA/ASHA/MS            PNR: X7K2QZ', 'Flight: 6E 2134', `Date: 20 JAN 2027`, 'From: DEL   To: BOM'];
+  const r = await verifyUpload(await T.ticketImage(lines));
+  assert.equal(r.passed, true, why(r));
+  // ... and someone else's pass with the same layout does not
+  const other = await verifyUpload(await T.ticketImage(lines.map((l) => l.replace('VERMA/ASHA/MS', 'SHARMA/RAHUL/MR'))));
+  assert.deepEqual(failedChecks(other), ['passenger_name']);
+});
+
+test('a reading that runs past the time limit is stopped: the passenger gets an answer, not a timeout error', async () => {
+  const { env } = await import('../../src/config/env.js');
+  const saved = env.documentReadTimeoutMs;
+  env.documentReadTimeoutMs = 8000; // extra readings are stopped at 75% of it
+  try {
+    const started = performance.now();
+    const r = await verifyUpload(await T.annotate(clean, [M.scribble(T.seededRandom(5), 120, 150, 700, 300, 'blue')]), { ...TRIP, passengerName: 'Rahul Sharma' });
+    assert.equal(r.error, undefined);
+    assert.equal(r.passed, false);
+    assert.ok(performance.now() - started < 8000, 'answered before the time limit');
+  } finally {
+    env.documentReadTimeoutMs = saved;
+  }
 });
