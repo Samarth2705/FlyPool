@@ -245,7 +245,7 @@ function TripSummary({ trip, customPickup }) {
 
         <div className="mt-5 rounded-lg bg-slate-50 px-4 py-3 text-sm text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
           <p className="font-medium text-slate-900 dark:text-white">Next: verify your flight</p>
-          <p className="mt-0.5">You&apos;ll add your flight number and a boarding pass or e-ticket.</p>
+          <p className="mt-0.5">You&apos;ll add your flight number and your boarding pass.</p>
         </div>
       </Card>
     </aside>

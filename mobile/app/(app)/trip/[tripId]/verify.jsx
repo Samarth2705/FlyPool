@@ -64,7 +64,7 @@ function validate(form, ticket, trip) {
     errors.dropArea = 'Destination must be different from the pickup location.';
   }
 
-  if (!ticket) errors.document = 'Add a photo or file of your boarding pass or e-ticket.';
+  if (!ticket) errors.document = 'Add a photo or file of your boarding pass.';
   return errors;
 }
 
@@ -382,8 +382,8 @@ export default function VerifyFlightScreen() {
 
             <SectionTitle
               number={3}
-              title="Boarding pass or e-ticket"
-              subtitle="A clear photo, screenshot or PDF showing your flight number and date."
+              title="Boarding pass"
+              subtitle="A photo, screenshot or PDF of your boarding pass with the whole barcode visible."
             />
             <TicketPicker value={ticket} onChange={changeTicket} error={errors.document} disabled={submitting} />
 
@@ -395,9 +395,9 @@ export default function VerifyFlightScreen() {
             </View>
             <View style={styles.demo}>
               <AppText variant="caption" style={styles.demoText}>
-                Demo verification: FlyPool reads your ticket and checks that it shows your name, this flight number
-                and your travel date. It can’t tell whether a ticket is genuine - nothing is confirmed with the
-                airline.
+                Demo verification: FlyPool scans the barcode on your boarding pass (PDF417, Aztec or QR code) and
+                checks that it is an airline boarding-pass barcode. It can’t tell whether a pass is genuine - nothing
+                is confirmed with the airline.
               </AppText>
             </View>
           </Card>

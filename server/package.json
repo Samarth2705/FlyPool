@@ -16,7 +16,7 @@
   },
   "type": "module",
   "dependencies": {
-    "@tesseract.js-data/eng": "^1.0.0",
+    "@napi-rs/canvas": "^1.2.1",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
@@ -27,7 +27,6 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.11.1",
     "sharp": "^0.35.5",
-    "tesseract.js": "^7.0.0",
     "unpdf": "^2.1.0",
     "zod": "^4.6.5",
     "zxing-wasm": "^3.1.6"

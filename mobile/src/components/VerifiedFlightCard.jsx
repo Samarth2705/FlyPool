@@ -112,7 +112,9 @@ export default function VerifiedFlightCard({ trip }) {
           <Row label="Airline">{verification.extraction.details.airline ?? 'not found'}</Row>
           <Row label="From">{airportText(verification.extraction.details.departureAirport)}</Row>
           <Row label="To">{airportText(verification.extraction.details.arrivalAirport)}</Row>
-          <Row label="Departs">{verification.extraction.details.departureTime ? formatTime(verification.extraction.details.departureTime) : 'not shown on the document'}</Row>
+          <Row label="Departs">{verification.extraction.details.departureTime
+              ? formatTime(verification.extraction.details.departureTime)
+              : /^(pdf_)?barcode$/.test(verification.extraction.source ?? '') ? 'not in the barcode' : 'not shown on the document'}</Row>
         </View>
       ) : null}
 

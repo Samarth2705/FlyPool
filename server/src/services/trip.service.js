@@ -9,7 +9,6 @@ import { todayInMumbai, tripDetailsSchema } from '../validators/trip.validators.
 import { airportByName, airportOfTrip } from '../data/mumbaiAreas.js';
 import { inspectDocument, requireVerificationAvailable, verifyFlightDetails } from './flightVerification.service.js';
 import { readTicketDocument } from './ticketReader.service.js';
-import { User } from '../models/User.js';
 import { VERIFIED_STATUSES } from './matching.service.js';
 import * as rideService from './ride.service.js';
 
@@ -148,19 +147,13 @@ export async function verifyFlight(tripId, userId, { airline, flightNumber, sche
 
   const { facts: documentFacts, bytes } = inspectDocument(document); // 400 if not a valid file
   requireVerificationAvailable(); // 503 if switched off - before any reading
-  const user = await User.findById(userId).select('name');
-  // The three details the ticket must show - they steer the reading of hard-to-read
-  // images (pen marks, tilt, blur: alternative OCR passes until they are read)
-  const fields = { flightNumber, travelDate: trip.travelDate, passengerName: user?.name ?? '', airport: airportOfTrip(trip)?.code ?? null };
-  // Read the document (400 if damaged; unreadable -> a failed check below)
-  const content = await readTicketDocument({ kind: documentFacts.kind, mimeType: document.mimeType, bytes, fields });
+  // Find and decode the boarding-pass barcode (400 if damaged; no barcode -> a failed check below)
+  const content = await readTicketDocument({ kind: documentFacts.kind, mimeType: document.mimeType, bytes });
   const result = await verifyFlightDetails({
     airline,
     flightNumber,
     travelDate: trip.travelDate,
     today: todayInMumbai(),
-    passengerName: fields.passengerName,
-    airport: fields.airport,
     document: content,
   });
 

@@ -2,7 +2,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseFlightNumber, nameMatchesAirline, airlineByCode } from '../../src/data/airlines.js';
-import { ticketLines } from '../helpers/tickets.js';
 
 // The verification service loads config/env.js, which needs these two. Set
 // harmless values first (no database is used here), so the tests run without
@@ -10,20 +9,16 @@ import { ticketLines } from '../helpers/tickets.js';
 process.env.MONGODB_URI ??= 'mongodb://127.0.0.1:1/unused';
 process.env.JWT_SECRET ??= 'unit-test-secret-that-is-long-enough-123';
 const { demoVerifier } = await import('../../src/services/flightVerification.service.js');
+const { parseBoardingPass } = await import('../../src/services/boardingPass.js');
+const { bcbp } = await import('../helpers/tickets.js');
 
-// The entered details, checked against a readable ticket that shows the same
-// flight and date (document reading itself: test/unit/ticketVerification.test.js)
+// A document whose boarding-pass barcode was read (as readTicketDocument returns it)
+const barcodeDocument = (text = bcbp({})) => ({ readable: true, source: 'barcode', barcodeFormat: 'PDF417', boardingPass: parseBoardingPass(text) });
+
+// The entered details with a document holding a boarding-pass barcode
+// (document reading itself: test/unit/ticketVerification.test.js)
 const verify = (airline, flightNumber, travelDate = '2026-10-20') =>
-  demoVerifier({
-    airline,
-    flightNumber,
-    travelDate,
-    today: '2026-10-11',
-    // Synthetic name. ("Test Passenger" no longer works: "Passenger" is a ticket
-    // label, never accepted as a name - see test/unit/passengerName.test.js)
-    passengerName: 'Asha Verma',
-    document: { readable: true, source: 'pdf_text', barcodes: [], text: ticketLines({ name: 'MS ASHA VERMA', flightNumber, date: travelDate }).join('\n') },
-  });
+  demoVerifier({ airline, flightNumber, travelDate, today: '2026-10-11', document: barcodeDocument() });
 
 test('flight numbers: IATA and ICAO codes, spaces, hyphens, leading zeros', () => {
   assert.equal(parseFlightNumber('6e 2134').normalized, '6E2134');
@@ -54,33 +49,28 @@ test('demo verification: deterministic results for the same input', () => {
   assert.equal(verify('IndiGo', '6E 2134').passed, true);
   assert.equal(verify('Indigo Airlines', 'IGO2134').passed, true);
   assert.deepEqual(verify('IndiGo', '6E 2134').flight, { airline: 'IndiGo', flightNumber: '6E2134', arrivalAirport: 'BOM' });
-  // The airline NAME typed is not compared - the ticket's flight number decides
+  // The airline NAME typed is not compared; the airline saved is the flight code's
   assert.equal(verify('IndiGo', 'AI 123').passed, true);
   assert.equal(verify('IndiGo', 'AI 123').flight.airline, 'Air India'); // what the code really is
-  // A code FlyPool doesn't list is checked against the ticket like any other; the typed name is kept
+  // A code FlyPool doesn't list is accepted like any other; the typed name is kept
   assert.equal(verify('Some Airline', 'ZZ 999').passed, true);
   assert.equal(verify('Some Airline', 'ZZ 999').flight.airline, 'Some Airline');
   assert.equal(verify('IndiGo', '6E 2134', '2026-10-01').passed, false); // date in the past
+  assert.equal(verify('IndiGo', 'hello').passed, false); // not a flight number
 });
 
 test('demo verification never passes without a readable document', () => {
-  const base = { airline: 'IndiGo', flightNumber: '6E 2134', travelDate: '2026-10-20', today: '2026-10-11', passengerName: 'Test Passenger' };
+  const base = { airline: 'IndiGo', flightNumber: '6E 2134', travelDate: '2026-10-20', today: '2026-10-11' };
   assert.equal(demoVerifier(base).passed, false); // no document at all
   assert.equal(demoVerifier({ ...base, document: { readable: false, problem: 'blank' } }).passed, false);
   assert.deepEqual(demoVerifier({ ...base, document: { readable: false, problem: 'blank' } }).checks.map((c) => c.name), ['document_readable']);
 });
 
 test('demo verification explains what failed', () => {
-  // The ticket shows 6E 2134; the passenger entered 6E 2135
-  const result = demoVerifier({
-    airline: 'IndiGo',
-    flightNumber: '6E 2135',
-    travelDate: '2026-10-20',
-    today: '2026-10-11',
-    passengerName: 'Asha Verma',
-    document: { readable: true, source: 'pdf_text', barcodes: [], text: ticketLines({ name: 'MS ASHA VERMA', flightNumber: '6E 2134', date: '2026-10-20' }).join('\n') },
-  });
-  const failed = result.checks.filter((c) => !c.passed);
-  assert.deepEqual(failed.map((c) => c.name), ['document_flight_number']);
-  assert.match(failed[0].message, /shows flight 6E 2134, not 6E 2135/);
+  const base = { airline: 'IndiGo', flightNumber: '6E 2134', travelDate: '2026-10-20', today: '2026-10-11' };
+  const noBarcode = demoVerifier({ ...base, document: { readable: true, source: 'barcode', boardingPass: null, barcodeProblem: 'no_barcode' } });
+  assert.deepEqual(noBarcode.checks.filter((c) => !c.passed).map((c) => c.name), ['boarding_pass_barcode']);
+  assert.match(noBarcode.checks.find((c) => !c.passed).message, /couldn’t find a boarding-pass barcode/);
+  const past = demoVerifier({ ...base, today: '2026-10-21', document: barcodeDocument() });
+  assert.deepEqual(past.checks.filter((c) => !c.passed).map((c) => c.name), ['flight_date']);
 });

@@ -1,9 +1,10 @@
-// Test tickets for flight verification. The server READS the document (OCR,
-// PDF text, boarding-pass barcodes) and checks it against the trip, so every
-// test that verifies a flight uploads a ticket showing that passenger's name,
-// flight and date - generated here, never a real ticket.
-//   PDFs: built in plain JavaScript.
-//   Images: rendered by the server's test helper (sharp) in a child process.
+// Test tickets for flight verification. The server finds the document's
+// barcode and checks it is an airline boarding pass (IATA BCBP) - nothing on
+// it is compared with the trip. So every test that verifies a flight uploads a
+// boarding pass with such a barcode - generated here, never a real ticket.
+//   Text-only PDFs (no barcode): built in plain JavaScript.
+//   Boarding passes (images and PDFs with a barcode): made by the server's test
+//   helper (sharp, zxing-wasm) in a child process.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import nodeAxios from 'axios/dist/node/axios.cjs';
@@ -28,7 +29,7 @@ export function ticketLines({ name = 'Asha Verma', airline = 'IndiGo', flightNum
   ].filter(Boolean);
 }
 
-// A minimal valid PDF with the lines as real text
+// A minimal valid PDF with the lines as real text - no barcode (an e-ticket)
 export function ticketPdf(lines) {
   const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
   const content = `BT /F1 14 Tf 50 780 Td 20 TL ${lines.map((l) => `(${esc(l)}) Tj T*`).join(' ')} ET`;
@@ -52,13 +53,22 @@ export function ticketPdf(lines) {
   return Buffer.from(pdf, 'latin1');
 }
 
-// An image made by server/test/helpers/make-ticket.mjs (kinds: ticket, phonePhoto, blank, photo)
+// A file made by server/test/helpers/make-ticket.mjs (kinds: ticket, phonePhoto, blank, photo, boardingPassPdf)
 const MAKE_TICKET = path.join(__dirname, '..', '..', 'server', 'test', 'helpers', 'make-ticket.mjs');
+const made = new Map(); // the same file is often asked for again: made once per test file
 export function testImage(opts) {
-  const out = execFileSync(process.execPath, [MAKE_TICKET, JSON.stringify(opts)], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  return Buffer.from(out, 'base64');
+  const key = JSON.stringify(opts);
+  if (!made.has(key)) made.set(key, execFileSync(process.execPath, [MAKE_TICKET, key], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
+  return Buffer.from(made.get(key), 'base64');
 }
-export const ticketImage = (details, format = 'png') => testImage({ kind: 'ticket', lines: ticketLines(details), format });
+// The details its barcode holds (not compared by the server - any boarding pass verifies)
+const barcodeFor = ({ name = 'Asha Verma', flightNumber = '6E 2134', date }) => ({ name, flightNumber, date });
+// A boarding pass image (PNG or JPEG) with its barcode (default PDF417)
+export const ticketImage = (details, format = 'png', barcodeFormat = 'PDF417') =>
+  testImage({ kind: 'ticket', lines: ticketLines(details), format, barcodeFor: barcodeFor(details), barcodeFormat });
+// A boarding pass PDF: the lines as text and its barcode drawn on the page
+export const boardingPassPdf = (details, barcodeFormat = 'PDF417') =>
+  testImage({ kind: 'boardingPassPdf', lines: ticketLines(details), barcodeFor: barcodeFor(details), barcodeFormat });
 
 // The account's name, as the server has it (outside the app's own client)
 const server = nodeAxios.create({ baseURL: api.defaults.baseURL, httpAgent: new (require('node:http').Agent)({ keepAlive: false }) });
@@ -66,9 +76,9 @@ async function accountName(token) {
   return (await server.get('/auth/me', { headers: { Authorization: `Bearer ${token}` } })).data.data.user.name;
 }
 
-// The document for POST /trips/:id/verification: a PDF e-ticket matching the trip
+// The document for POST /trips/:id/verification: a boarding pass PDF for the trip
 export async function ticketFor(token, trip, { airline = 'IndiGo', flightNumber = '6E 2134' } = {}) {
   const name = await accountName(token);
-  const pdf = ticketPdf(ticketLines({ name, airline, flightNumber, date: trip.travelDate }));
+  const pdf = boardingPassPdf({ name, airline, flightNumber, date: trip.travelDate });
   return { mimeType: 'application/pdf', dataBase64: pdf.toString('base64') };
 }

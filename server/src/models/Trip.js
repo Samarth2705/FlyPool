@@ -51,21 +51,26 @@ const verificationSchema = new Schema(
       sizeBytes: Number,
       receivedAt: Date,
     },
-    // What was read from the document (barcode / OCR / PDF text) - facts only:
-    // never the document's text or the passenger's name.
+    // What was read from the document (its boarding-pass barcode) - flight
+    // facts only: never the decoded barcode, the passenger's name or the PNR.
     //   status: "read" | "unreadable" | "not_configured" (trips verified before reading existed)
+    // Trips verified before barcode-only verification (2026-12) also have the
+    // OCR-era fields: confidence, flightNumbers, flightMatched, dates,
+    // airportFound, nameMatched.
     extraction: {
       status: { type: String, default: 'not_configured' },
-      problem: String, // why it was unreadable: blank, too_small, no_text, ...
-      source: String, // ocr | barcode+ocr | pdf_text
+      problem: String, // unreadable: blank, too_small, ... / no boarding pass: no_barcode, barcode_unreadable, not_boarding_pass
+      source: String, // barcode (image) | pdf_barcode (OCR era: ocr | barcode+ocr | pdf_text)
       confidence: Number, // OCR confidence 0-100 (images only)
       flightNumbers: { type: [String], default: undefined }, // read exactly as written
       flightMatched: Boolean, // the entered flight number is on the document (allowing OCR look-alikes)
       dates: { type: [String], default: undefined },
       airportFound: Boolean, // the trip's airport (BOM / NMI) is on the document
       nameMatched: Boolean,
-      boardingPassBarcode: Boolean,
-      // The flight as read off the document (null = not found). Never the passenger's name.
+      boardingPassBarcode: Boolean, // a valid boarding-pass (IATA BCBP) barcode was decoded
+      barcodeFormat: String, // PDF417 | Aztec | QRCode
+      barcodeLegs: Number, // flights in the barcode (1-4)
+      // The (first) flight in the barcode. Never the passenger's name.
       details: {
         airline: String,
         flightNumber: String,

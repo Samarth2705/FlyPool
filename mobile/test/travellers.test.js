@@ -12,7 +12,7 @@ import { screen, within } from 'expo-router/testing-library';
 import api from '../src/api/client';
 import { addDays, formatTime, todayInMumbai } from '../src/shared/dates';
 import { act, launchApp, newUserDetails, press, signedInUser, typeInto, waitFor } from './helpers';
-import { ticketFor, ticketLines, ticketPdf } from './tickets';
+import { boardingPassPdf, ticketFor } from './tickets';
 
 const network = globalThis.network;
 const device = globalThis.device;
@@ -141,8 +141,8 @@ test('after verifying in the app, Find Travellers lists the server’s compatibl
   const matches = controlMatches();
   await launchApp(`/trip/${trip.id}/verify`);
   await screen.findByTestId('trip-route');
-  // The passenger's own e-ticket: their name, this flight, the trip's date
-  const PDF = ticketPdf(ticketLines({ date: trip.travelDate }));
+  // The passenger's boarding pass (with its boarding-pass barcode)
+  const PDF = boardingPassPdf({ date: trip.travelDate });
   const uri = device.files.inCache('e-ticket.pdf', PDF);
   device.documentPicker.answer = { uri, name: 'e-ticket.pdf', mimeType: 'application/pdf', size: PDF.length };
   await press(screen.getByTestId('ticket-upload'));

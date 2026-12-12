@@ -21,7 +21,7 @@ FlyPool helps passengers arriving at Mumbai Airport (BOM) find other verified tr
 | --- | --- |
 | Accounts | Register and log in (name, email, +91 mobile number, password). Passwords are bcrypt-hashed. The website uses an HttpOnly cookie; the app uses a 30-day bearer token kept in the phone's secure storage (Keychain / Keystore). Logout revokes the token on the server. |
 | Trip planning | Pickup (Terminal 1 / 2 or another point), destination, travel date, landing time, passengers, bags, open to sharing. Saving twice never creates a duplicate trip. |
-| Flight verification | Upload or photograph a boarding pass / e-ticket (image or PDF) and enter the flight number. **Demo mode:** FlyPool checks the details itself — it is *not* a confirmation from the airline. |
+| Flight verification | Upload or photograph a boarding pass (image or PDF) and enter the flight number. **Demo mode:** FlyPool decodes the boarding pass's barcode (PDF417, Aztec or QR) and checks it is an airline boarding-pass barcode (IATA BCBP) — nothing on it is compared with the trip, and it is *not* a confirmation from the airline. |
 | Compatible travellers | Real, verified travellers on nearby flights going the same way, best match first. Others are shown by area, group size, flight and arrival time only — never names or contact details. |
 | Ride selection | Shared ride (start one or join one) or Travel Alone, Sedan or SUV, with seat and bag limits and a server-calculated fare estimate with breakdown. |
 | Booking | Review summary, confirm, and get a booking reference (`FP-XXXXXXXX`). |

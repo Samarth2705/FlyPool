@@ -1,6 +1,7 @@
 // Test documents for flight verification, generated on the fly so each test
 // can make a ticket that matches (or deliberately contradicts) its own trip.
 // Nothing here is a real ticket: the details are whatever the test passes in.
+import zlib from 'node:zlib';
 import sharp from 'sharp';
 import { writeBarcode } from 'zxing-wasm/full';
 
@@ -25,59 +26,149 @@ export function ticketLines({ name = 'Test Passenger', airline = 'IndiGo', fligh
   ].filter(Boolean);
 }
 
-// A minimal, valid one-page PDF with the lines as real text (Helvetica)
-export function ticketPdf(lines) {
-  const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
-  const content = `BT /F1 14 Tf 50 780 Td 20 TL ${lines.map((l) => `(${esc(l)}) Tj T*`).join(' ')} ET`;
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-  ];
-  let pdf = '%PDF-1.4\n';
+// A minimal, valid PDF from its objects (strings or Buffers; object 1 is the catalog)
+function buildPdf(objects) {
+  const parts = [Buffer.from('%PDF-1.4\n', 'latin1')];
+  let length = parts[0].length;
   const offsets = [];
   objects.forEach((o, i) => {
-    offsets.push(pdf.length);
-    pdf += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    offsets.push(length);
+    const part = Buffer.concat([Buffer.from(`${i + 1} 0 obj\n`, 'latin1'), Buffer.isBuffer(o) ? o : Buffer.from(o, 'latin1'), Buffer.from('\nendobj\n', 'latin1')]);
+    parts.push(part);
+    length += part.length;
   });
-  const xref = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  pdf += offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(pdf, 'latin1');
+  let tail = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  tail += offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
+  tail += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${length}\n%%EOF\n`;
+  return Buffer.concat([...parts, Buffer.from(tail, 'latin1')]);
+}
+const stream = (content, dict = '') => {
+  const data = Buffer.isBuffer(content) ? content : Buffer.from(content, 'latin1');
+  return Buffer.concat([Buffer.from(`<< /Length ${data.length} ${dict} >>\nstream\n`, 'latin1'), data, Buffer.from('\nendstream', 'latin1')]);
+};
+const textContent = (lines) => {
+  const esc = (s) => s.replace(/[\\()]/g, (c) => `\\${c}`);
+  return `BT /F1 14 Tf 50 780 Td 20 TL ${lines.map((l) => `(${esc(l)}) Tj T*`).join(' ')} ET`;
+};
+const PAGE = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >>';
+const FONT = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+
+// A minimal, valid one-page PDF with the lines as real text (Helvetica) - no barcode
+export function ticketPdf(lines) {
+  return buildPdf(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', `${PAGE} >> >>`, stream(textContent(lines)), FONT]);
+}
+
+// A barcode's modules (one pixel each): { width, height, dark(x, y) }
+async function barcodeModules(text, format) {
+  const out = await writeBarcode(text, { format, scale: 1 });
+  if (out.error) throw new Error(out.error);
+  const { data, info } = await sharp(Buffer.from(await out.image.arrayBuffer())).greyscale().raw().toBuffer({ resolveWithObject: true });
+  return { width: info.width, height: info.height, dark: (x, y) => data[(y * info.width + x) * info.channels] < 128 };
+}
+
+// A PDF e-ticket / boarding pass: the lines as text, and below them a barcode
+// (default PDF417) holding barcodeText. drawn: 'vector' - the barcode drawn as
+// shapes (as airline systems generate PDFs) or 'image' - embedded as a picture
+// (a scan, or a PDF saved from a screenshot). pages: blank pages put before it.
+export async function boardingPassPdf(lines, barcodeText, { barcodeFormat = 'PDF417', drawn = 'vector', pagesBefore = 0 } = {}) {
+  const m = await barcodeModules(barcodeText, barcodeFormat);
+  const module = Math.min(4, 480 / m.width); // points per module, at most 480 pt wide
+  const [left, top] = [50, 600];
+  let barcodeContent;
+  let image = null;
+  if (drawn === 'vector') {
+    const rects = [];
+    for (let y = 0; y < m.height; y += 1) {
+      for (let x = 0; x < m.width; ) {
+        if (!m.dark(x, y)) {
+          x += 1;
+          continue;
+        }
+        let run = 1;
+        while (x + run < m.width && m.dark(x + run, y)) run += 1;
+        rects.push(`${(left + x * module).toFixed(2)} ${(top - (y + 1) * module).toFixed(2)} ${(run * module).toFixed(2)} ${module.toFixed(2)} re`);
+        x += run;
+      }
+    }
+    barcodeContent = `0 g ${rects.join(' ')} f`;
+  } else {
+    const scale = 4;
+    const { data, info } = await sharp(await barcodePng(barcodeText, barcodeFormat, scale)).greyscale().extractChannel(0).raw().toBuffer({ resolveWithObject: true });
+    image = stream(zlib.deflateSync(data), `/Type /XObject /Subtype /Image /Width ${info.width} /Height ${info.height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode`);
+    const w = Math.min(480, info.width / 2);
+    const h = (w * info.height) / info.width;
+    barcodeContent = `q ${w.toFixed(2)} 0 0 ${h.toFixed(2)} ${left} ${(top - h).toFixed(2)} cm /Im1 Do Q`;
+  }
+  const blankPages = Array.from({ length: pagesBefore }, (_, i) => 7 + i);
+  const kids = [...blankPages.map((n) => `${n} 0 R`), '3 0 R'].join(' ');
+  return buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${kids}] /Count ${pagesBefore + 1} >>`,
+    `${PAGE}${image ? ' /XObject << /Im1 6 0 R >>' : ''} >> >>`,
+    stream(`${textContent(lines)} ${barcodeContent}`),
+    FONT,
+    image ?? '<< >>',
+    ...blankPages.map(() => '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>'),
+  ]);
 }
 
 const escapeXml = (s) => s.replace(/[<>&"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-// The lines rendered as an image (black text on white, like a screenshot)
-export async function ticketImage(lines, { format = 'png', width = 1200, barcodeText = null } = {}) {
+// The lines rendered as an image (black text on white, like a screenshot),
+// with a boarding-pass barcode under them when barcodeText is given
+export async function ticketImage(lines, { format = 'png', width = 1200, barcodeText = null, barcodeFormat = 'PDF417' } = {}) {
   const height = 120 + lines.length * 64 + (barcodeText ? 320 : 0);
   const text = lines
     .map((l, i) => `<text x="40" y="${90 + i * 64}" font-family="Arial, Helvetica, sans-serif" font-size="36">${escapeXml(l)}</text>`)
     .join('');
   let image = sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#fff"/>${text}</svg>`));
   if (barcodeText) {
-    const code = await boardingPassBarcode(barcodeText);
+    const code = await barcodeImage(barcodeText, barcodeFormat);
     image = sharp(await image.png().toBuffer()).composite([{ input: code, left: 40, top: height - 300 }]);
   }
   return format === 'jpeg' ? image.jpeg({ quality: 90 }).toBuffer() : image.png().toBuffer();
 }
 
-// An IATA BCBP string (Resolution 792, one leg)
-export function bcbp({ surname = 'PASSENGER', given = 'TEST', pnr = 'X7K2QZ', from = 'DEL', to = 'BOM', carrier = '6E', flight = '2134', julian = 354 }) {
+// An IATA BCBP string (Resolution 792) - the data in a boarding-pass barcode.
+// Synthetic values only. conditional: the first leg's optional data (starts
+// with ">"); more: further legs ({ pnr, from, to, carrier, flight, julian });
+// security: optional security data (appended as "^1" + length + data).
+export function bcbp({ surname = 'PASSENGER', given = 'TEST', pnr = 'X7K2QZ', from = 'DEL', to = 'BOM', carrier = '6E', flight = '2134', julian = 354, conditional = '', more = [], security = null } = {}) {
   const name = `${surname}/${given}`.padEnd(20).slice(0, 20);
-  return `M1${name}E${pnr.padEnd(7)}${from}${to}${carrier.padEnd(3)}${flight.padStart(4, '0').padEnd(5)}${String(julian).padStart(3, '0')}Y014C0012 100`;
+  const leg = (l, variable = '') =>
+    `${l.pnr.padEnd(7)}${l.from}${l.to}${l.carrier.padEnd(3)}${l.flight.padStart(4, '0').padEnd(5)}${String(l.julian).padStart(3, '0')}Y014C0012 1${variable.length.toString(16).toUpperCase().padStart(2, '0')}${variable}`;
+  const legs = [leg({ pnr, from, to, carrier, flight, julian }, conditional), ...more.map((l) => leg({ pnr, from, to, carrier, flight, julian, ...l }))];
+  const sec = security == null ? '' : `^1${security.length.toString(16).toUpperCase().padStart(2, '0')}${security}`;
+  return `M${legs.length}${name}E${legs.join('')}${sec}`;
+}
+
+// "2026-12-20" -> day of the year (BCBP date of flight)
+export const dayOfYear = (iso) => Math.round((Date.parse(`${iso}T00:00:00Z`) - Date.parse(`${iso.slice(0, 4)}-01-01T00:00:00Z`)) / 86_400_000) + 1;
+
+// A BCBP string for a trip's details: "Asha Verma", "6E 2134", "2026-12-20"
+export function bcbpFor({ name = 'Test Passenger', flightNumber = '6E 2134', date = '2026-12-20', from = 'DEL', to = 'BOM' } = {}) {
+  const words = name.toUpperCase().replace(/[^A-Z ]/g, '').trim().split(/\s+/);
+  const [, carrier, flight] = /^([A-Z0-9]{2})\s*-?\s*(\d{1,4})/i.exec(flightNumber.replace(/\s+/g, ' ')) ?? [null, '6E', '2134'];
+  return bcbp({ surname: words.at(-1), given: words.slice(0, -1).join(' ') || 'X', carrier: carrier.toUpperCase(), flight, julian: dayOfYear(date), from, to });
+}
+
+// A barcode (PDF417, Aztec or QRCode) as a PNG, `scale` pixels per module
+export async function barcodePng(text, format = 'PDF417', scale = 3) {
+  const out = await writeBarcode(text, { format, scale });
+  if (out.error) throw new Error(out.error);
+  return Buffer.from(await out.image.arrayBuffer());
+}
+
+// A barcode sized for a ticket: PDF417 up to 900 x 260 px, square codes 300 px
+export async function barcodeImage(text, format = 'PDF417') {
+  const png = await barcodePng(text, format, format === 'PDF417' ? 3 : 8);
+  return format === 'PDF417'
+    ? sharp(png).resize({ width: 900, height: 260, fit: 'inside' }).png().toBuffer()
+    : sharp(png).resize(300, 300, { kernel: 'nearest' }).png().toBuffer();
 }
 
 // A PDF417 boarding-pass barcode as a PNG
-export async function boardingPassBarcode(text) {
-  const out = await writeBarcode(text, { format: 'PDF417', scale: 3 });
-  if (out.error) throw new Error(out.error);
-  const png = Buffer.from(await out.image.arrayBuffer());
-  return sharp(png).resize({ width: 900, height: 260, fit: 'inside' }).png().toBuffer();
-}
+export const boardingPassBarcode = (text) => barcodeImage(text, 'PDF417');
 
 // One flat colour, e.g. a completely black or white "photo"
 export const blankImage = (background, format = 'jpeg', size = 1200) =>
@@ -271,7 +362,7 @@ export async function tableTicketImage({ name, flightNumber, date, airline = 'In
 // A different airline format: SpiceJet-style details in a serif font, the name
 // as SURNAME/GIVEN TITLE and a compact date (20JAN27). Generic layout marked
 // DEMO - not a copy of any airline's real boarding pass.
-export async function spiceJetStyleImage({ name = 'VERMA/ASHA MS', flightNumber = 'SG 8169', date = '20JAN27' } = {}) {
+export async function spiceJetStyleImage({ name = 'VERMA/ASHA MS', flightNumber = 'SG 8169', date = '20JAN27', barcodeText = null, barcodeFormat = 'Aztec' } = {}) {
   const t = (x, y, size, text, weight = 400, fill = '#1a1a1a') =>
     `<text x="${x}" y="${y}" font-family="Georgia, 'Times New Roman', serif" font-size="${size}" font-weight="${weight}" fill="${fill}">${escapeXml(text)}</text>`;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="600"><rect width="1500" height="600" fill="#fffdf8"/>
@@ -282,7 +373,14 @@ export async function spiceJetStyleImage({ name = 'VERMA/ASHA MS', flightNumber 
     ${t(40, 430, 26, 'DEL Delhi  ->  BOM Mumbai T1     Boarding 07:35     PNR QW8E2R')}
     ${t(40, 540, 20, 'DEMO - NOT VALID FOR TRAVEL. Synthetic test document.', 400, '#888')}
   </svg>`;
-  return sharp(Buffer.from(svg)).png().toBuffer();
+  const page = await sharp(Buffer.from(svg)).png().toBuffer();
+  if (!barcodeText) return page;
+  // the barcode in the empty right-hand part of the pass
+  const code = await barcodeImage(barcodeText, barcodeFormat);
+  const { width, height } = await sharp(code).metadata();
+  const scale = Math.min(1, 440 / width, 300 / height);
+  const fitted = await sharp(code).resize(Math.round(width * scale), Math.round(height * scale), { kernel: 'nearest' }).png().toBuffer();
+  return sharp(page).composite([{ input: fitted, left: 1020, top: 150 }]).png().toBuffer();
 }
 
 // Poor lighting: a shadow darkening one side of the photo, plus camera grain

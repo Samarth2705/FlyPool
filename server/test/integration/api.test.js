@@ -39,7 +39,6 @@ const { PaymentEvent } = await import('../../src/models/PaymentEvent.js');
 const { IdentityVerification } = await import('../../src/models/IdentityVerification.js');
 const { RideIntent } = await import('../../src/models/RideIntent.js');
 const { PoolLock } = await import('../../src/models/PoolLock.js');
-const { stopTicketReader } = await import('../../src/services/ticketReader.service.js');
 const T = await import('../helpers/tickets.js');
 
 let server;
@@ -53,7 +52,6 @@ before(async () => {
 });
 
 after(async () => {
-  await stopTicketReader();
   server?.close();
   await mongoose.disconnect();
   await replSet.stop();
@@ -61,9 +59,14 @@ after(async () => {
 
 // ---- helpers --------------------------------------------------------------------
 const AIRPORT = 'Chhatrapati Shivaji Maharaj International Airport, Mumbai';
-// A ticket PDF showing this passenger's name, flight and date (test/helpers/tickets.js)
-const ticketFor = (u, { airline = 'Air India', flightNumber = 'AI123', date = FUTURE_DATE, ...rest } = {}) =>
-  T.asDocument(T.ticketPdf(T.ticketLines({ name: u.name, airline, flightNumber, date, ...rest })), 'application/pdf');
+// A boarding pass (PNG) with a boarding-pass barcode (IATA BCBP) for this
+// passenger, flight, date and route (test/helpers/tickets.js). Verification
+// only checks the barcode is a boarding pass - none of these are compared.
+const airportCode = (place, fallback) => /^[A-Z]{3}\b/.exec(place ?? '')?.[0] ?? fallback;
+const ticketFor = async (u, { airline = 'Air India', flightNumber = 'AI123', date = FUTURE_DATE, from = 'DEL Delhi', to = 'BOM Mumbai T2', ...rest } = {}) => {
+  const barcodeText = T.bcbpFor({ name: u.name, flightNumber, date, from: airportCode(from, 'DEL'), to: airportCode(to, 'BOM') });
+  return T.asDocument(await T.ticketImage(T.ticketLines({ name: u.name, airline, flightNumber, date, from, to, ...rest }), { barcodeText }), 'image/png');
+};
 const FUTURE_DATE = '2026-12-20';
 let userCounter = 0;
 
@@ -127,7 +130,7 @@ async function passenger({ verify = true, airline = 'Air India', flightNumber = 
       flightNumber,
       scheduledArrivalTime: created.data.trip.expectedArrivalTime,
       // the ticket names the trip's airport (Mumbai BOM by default, or Navi Mumbai NMI)
-      document: ticketFor(u, { airline, flightNumber, date: created.data.trip.travelDate, ...(created.data.trip.airport === 'NMI' ? { to: 'NMI Navi Mumbai T1' } : {}) }),
+      document: await ticketFor(u, { airline, flightNumber, date: created.data.trip.travelDate, ...(created.data.trip.airport === 'NMI' ? { to: 'NMI Navi Mumbai T1' } : {}) }),
     });
     assert.equal(v.status, 200, JSON.stringify(v.error));
   }
@@ -409,11 +412,12 @@ test('trip creation persists, retries do not duplicate, current trip follows sta
 // ---- 14 + 15. flight verification ---------------------------------------------------
 test('verification failure keeps the trip unchanged and the passenger can retry', async () => {
   const p = await passenger({ verify: false, expectedArrivalTime: '09:00' });
-  const wrongFlight = await p.api('POST', `/trips/${p.id}/verification`, {
-    airline: 'Air India', flightNumber: 'AI 124', scheduledArrivalTime: '11:30', document: ticketFor(p, { flightNumber: 'AI 123' }),
+  // An e-ticket without a boarding-pass barcode
+  const noBarcode = await p.api('POST', `/trips/${p.id}/verification`, {
+    airline: 'Air India', flightNumber: 'AI 124', scheduledArrivalTime: '11:30', document: T.asDocument(T.ticketPdf(T.ticketLines({ name: p.name, flightNumber: 'AI 124' })), 'application/pdf'),
   });
-  assert.equal(wrongFlight.status, 422);
-  assert.match(wrongFlight.error.message, /shows flight AI 123, not AI 124/);
+  assert.equal(noBarcode.status, 422);
+  assert.match(noBarcode.error.message, /couldn’t find a boarding-pass barcode/);
 
   let trip = (await p.api('GET', `/trips/${p.id}`)).data.trip;
   assert.equal(trip.expectedArrivalTime, '09:00'); // not overwritten by the failed attempt
@@ -421,13 +425,14 @@ test('verification failure keeps the trip unchanged and the passenger can retry'
   assert.equal(trip.status, 'awaiting_verification');
   assert.equal(trip.verification.status, 'failed');
 
-  // An airline code FlyPool doesn't list is compared with the ticket like any other (here: a different number)
-  const unknown = await p.api('POST', `/trips/${p.id}/verification`, {
-    airline: 'Zed Air', flightNumber: 'ZZ 999', scheduledArrivalTime: '11:30', document: ticketFor(p, { airline: 'Zed Air', flightNumber: 'ZZ 998' }),
+  // A QR code that isn't a boarding pass
+  const qr = await p.api('POST', `/trips/${p.id}/verification`, {
+    airline: 'Zed Air', flightNumber: 'ZZ 999', scheduledArrivalTime: '11:30',
+    document: T.asDocument(await T.ticketImage(T.ticketLines({ name: p.name }), { barcodeText: 'https://example.com/pass', barcodeFormat: 'QRCode' }), 'image/png'),
   });
-  assert.equal(unknown.status, 422);
-  assert.match(unknown.error.message, /shows flight ZZ 998, not ZZ 999/);
-  const malformed = await p.api('POST', `/trips/${p.id}/verification`, { airline: 'IndiGo', flightNumber: 'hello', scheduledArrivalTime: '11:30', document: ticketFor(p) });
+  assert.equal(qr.status, 422);
+  assert.match(qr.error.message, /isn’t an airline boarding-pass barcode/);
+  const malformed = await p.api('POST', `/trips/${p.id}/verification`, { airline: 'IndiGo', flightNumber: 'hello', scheduledArrivalTime: '11:30', document: await ticketFor(p) });
   assert.equal(malformed.status, 400);
   const fakeFile = await p.api('POST', `/trips/${p.id}/verification`, {
     airline: 'Air India', flightNumber: 'AI 123', scheduledArrivalTime: '11:30',
@@ -435,18 +440,19 @@ test('verification failure keeps the trip unchanged and the passenger can retry'
   });
   assert.equal(fakeFile.error.code, 'INVALID_DOCUMENT');
 
-  const retry = await p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber: 'aic 0123', scheduledArrivalTime: '11:30', document: ticketFor(p, { flightNumber: 'AI 123' }) });
+  // Any boarding pass verifies: its flight (AI 456 here) is not compared with the one typed
+  const retry = await p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber: 'aic 0123', scheduledArrivalTime: '11:30', document: await ticketFor(p, { flightNumber: 'AI 456' }) });
   assert.equal(retry.status, 200);
   trip = retry.data.trip;
   assert.equal(trip.status, 'flight_verified');
-  assert.equal(trip.flight.flightNumber, 'AI123'); // ICAO + leading zero normalised
+  assert.equal(trip.flight.flightNumber, 'AI123'); // as typed: ICAO + leading zero normalised
   assert.equal(trip.expectedArrivalTime, '11:30');
   assert.equal(trip.verification.method, 'demo');
 });
 
 test('verification unavailable or failing service never reports success', async () => {
   const p = await passenger({ verify: false });
-  const call = () => p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber: 'AI123', scheduledArrivalTime: '10:00', document: ticketFor(p) });
+  const call = async () => p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber: 'AI123', scheduledArrivalTime: '10:00', document: await ticketFor(p) });
   const original = env.flightVerificationMode;
   try {
     env.flightVerificationMode = 'off'; // e.g. production without a provider configured
@@ -471,36 +477,27 @@ test('verification unavailable or failing service never reports success', async 
   assert.equal(trip.verification.status, 'not_started'); // nothing recorded
 });
 
-test('Phase 15: the document is read - blank, unrelated and mismatched tickets are refused through the API', async () => {
+test('the boarding-pass barcode decides: blank, unrelated and barcode-less documents are refused through the API; nothing is compared', async () => {
   const p = await passenger({ verify: false, travelDate: '2027-01-15', expectedArrivalTime: '08:00' });
   const send = (document, flightNumber = 'AI 123') =>
     p.api('POST', `/trips/${p.id}/verification`, { airline: 'Air India', flightNumber, scheduledArrivalTime: '08:00', document });
   const date = '2027-01-15';
+  const lines = T.ticketLines({ name: p.name, airline: 'Air India', flightNumber: 'AI 123', date });
 
-  // Black image, unrelated photo, other flight, other date: each refused with its reason
+  // Each refused with its reason - and the passenger can upload another document
   const attempts = [
     [T.asDocument(await T.blankImage('#000000'), 'image/jpeg'), 'document_readable', /looks blank/],
-    // nothing of the three details can be read: asked for a clearer ticket, not refused for anything unrelated
-    [T.asDocument(await T.photoImage(), 'image/jpeg'), ['document_flight_number', 'document_date', 'passenger_name'], /couldn’t find a flight number on your document. Upload a clearer/],
-    [ticketFor(p, { flightNumber: 'AI 456', date }), 'document_flight_number', /shows flight AI 456, not AI 123/],
-    [ticketFor(p, { flightNumber: 'AI 123', date: '2027-01-22' }), 'document_date', /but your trip is on 15 Jan 2027/],
-    // Phase 3B: the passenger name must be the account holder's full name, in the passenger field
-    // (the account is "Test User <n>"; the tickets are synthetic)
-    [ticketFor(p, { flightNumber: 'AI 123', date, name: 'MR TEST SHARMA' }), 'passenger_name', /doesn’t match the name on your FlyPool account/], // first name only
-    [ticketFor(p, { flightNumber: 'AI 123', date, name: 'MR RAHUL USER' }), 'passenger_name', /doesn’t match the name on your FlyPool account/], // surname only
-    [
-      T.asDocument(T.ticketPdf([...T.ticketLines({ name: null, airline: 'Air India', flightNumber: 'AI 123', date }), `Booked by: ${p.name}`]), 'application/pdf'),
-      'passenger_name',
-      /couldn’t find the passenger name on your document/, // the name, but not as the passenger
-    ],
+    [T.asDocument(await T.photoImage(), 'image/jpeg'), 'boarding_pass_barcode', /couldn’t find a boarding-pass barcode \(PDF417, Aztec or QR code\)/],
+    [T.asDocument(T.ticketPdf(lines), 'application/pdf'), 'boarding_pass_barcode', /couldn’t find a boarding-pass barcode/], // an e-ticket: no barcode
+    [T.asDocument(await T.ticketImage(lines, { barcodeText: 'https://example.com/pass', barcodeFormat: 'QRCode' }), 'image/png'), 'boarding_pass_barcode', /isn’t an airline boarding-pass barcode/],
+    [T.asDocument(await T.demoBoardingPassImage({ name: p.name, flightNumber: 'AI 123', date }), 'image/png'), 'boarding_pass_barcode', /isn’t an airline boarding-pass barcode/],
   ];
   for (const [document, check, message] of attempts) {
     const res = await send(document);
     assert.equal(res.status, 422, String(check));
     assert.equal(res.error.code, 'VERIFICATION_FAILED');
     assert.match(res.error.message, message);
-    assert.deepEqual(res.error.details.map((d) => d.name), [check].flat());
-    assert.equal(/SHARMA|RAHUL/i.test(JSON.stringify(res)), false); // the name read off a ticket is never sent back
+    assert.deepEqual(res.error.details.map((d) => d.name), [check]);
   }
   let trip = (await p.api('GET', `/trips/${p.id}`)).data.trip;
   assert.equal(trip.status, 'awaiting_verification'); // nothing approved
@@ -511,25 +508,31 @@ test('Phase 15: the document is read - blank, unrelated and mismatched tickets a
   const broken = await send({ mimeType: 'application/pdf', dataBase64: Buffer.from('%PDF-1.4\nbroken').toString('base64') });
   assert.equal(broken.error.code, 'INVALID_DOCUMENT');
 
-  // The right ticket verifies - labelled as a demo check, with what was read stored as facts only
-  const ok = await send(ticketFor(p, { flightNumber: 'AI 123', date }));
+  // A boarding pass verifies - even one whose name, flight and date differ from the
+  // trip (nothing is compared). Labelled as a demo check, stored as flight facts only.
+  const other = T.bcbpFor({ name: 'Rahul Sharma', flightNumber: 'AI 456', date: '2027-01-22' });
+  const pdf = await T.boardingPassPdf(T.ticketLines({ name: 'MR RAHUL SHARMA', flightNumber: 'AI 456' }), other);
+  const ok = await send(T.asDocument(pdf, 'application/pdf'));
   assert.equal(ok.status, 200, JSON.stringify(ok.error));
   trip = ok.data.trip;
   assert.equal(trip.status, 'flight_verified');
+  assert.equal(trip.flight.flightNumber, 'AI123'); // the flight typed for the trip
   assert.equal(trip.verification.method, 'demo');
-  assert.equal(trip.verification.extraction.status, 'read');
-  assert.equal(trip.verification.extraction.source, 'pdf_text');
+  assert.deepEqual(trip.verification.checks.map((c) => c.name), ['document_readable', 'boarding_pass_barcode', 'flight_date']);
+  const extraction = { ...trip.verification.extraction, details: { ...trip.verification.extraction.details } };
+  assert.deepEqual(extraction, {
+    status: 'read',
+    source: 'pdf_barcode',
+    boardingPassBarcode: true,
+    barcodeFormat: 'PDF417',
+    barcodeLegs: 1,
+    details: { airline: 'Air India', flightNumber: 'AI456', departureAirport: 'DEL', arrivalAirport: 'BOM' },
+  });
   // Five separate answers - and demo mode never claims the booking is authentic
   assert.deepEqual(trip.verification.levels, { fileAccepted: true, documentReadable: true, detailsExtracted: true, detailsMatched: true, authenticityConfirmed: false });
   assert.equal(trip.verification.authenticity.confirmed, false);
-  assert.deepEqual(
-    { ...trip.verification.extraction.details },
-    { airline: 'Air India', flightNumber: 'AI123', departureAirport: 'DEL', arrivalAirport: 'BOM', date, departureTime: null },
-  );
-  assert.deepEqual(trip.verification.extraction.flightNumbers, ['AI123']);
-  assert.ok(trip.verification.extraction.dates.includes(date));
   const stored = JSON.stringify((await Trip.findById(p.id)).toObject());
-  for (const text of [p.name, 'X7K2QZ', 'E-TICKET']) assert.equal(stored.includes(text), false, `stored ${text}`);
+  for (const text of [p.name, 'SHARMA', 'X7K2QZ', other]) assert.equal(stored.includes(text), false, `stored ${text}`);
 });
 
 test('the 8 MB upload route rejects anonymous requests before reading the body', async () => {
@@ -1553,11 +1556,11 @@ test('airports: Navi Mumbai trips store their airport, are verified against it, 
   assert.equal((await u.api('POST', '/trips', tripBody({ pickupTerminal: null, travelDate: date }))).error.details[0].field, 'pickupTerminal');
   assert.equal((await u.api('POST', '/trips', tripBody({ travelDate: date }))).data.trip.airport, 'BOM');
 
-  // Verification compares only name, flight number and date: a ticket that names Mumbai
-  // Airport still verifies this Navi Mumbai trip, and the trip's own pickup airport is recorded
+  // Verification compares nothing on the pass: one arriving at Mumbai Airport still
+  // verifies this Navi Mumbai trip, and the trip's own pickup airport is recorded
   const verify = (document) =>
     u.api('POST', `/trips/${created.data.trip.id}/verification`, { airline: 'Air India', flightNumber: 'AI123', scheduledArrivalTime: '10:00', document });
-  const ok = await verify(ticketFor(u, { date, to: 'BOM Mumbai T2' }));
+  const ok = await verify(await ticketFor(u, { date, to: 'BOM Mumbai T2' }));
   assert.equal(ok.status, 200, JSON.stringify(ok.error));
   assert.equal(ok.data.trip.flight.arrivalAirport, 'NMI');
   assert.equal(ok.data.trip.flight.arrivalTerminal, 'T1');
@@ -1593,17 +1596,17 @@ test('arrival airport: never a reason to refuse; airport pickups record the pick
     return { ...u, id: created.data.trip.id };
   };
 
-  // Mumbai Airport trip: an e-ticket for the flight LEAVING Mumbai is accepted (only name,
-  // flight number and date are compared); the pickup airport and terminal are recorded
+  // Mumbai Airport trip: a pass for the flight LEAVING Mumbai is accepted (nothing is
+  // compared); the pickup airport and terminal are recorded
   const A = await unverified({});
-  const leaving = await verify(A, ticketFor(A, { date, from: 'BOM Mumbai T2', to: 'DEL Delhi' }));
+  const leaving = await verify(A, await ticketFor(A, { date, from: 'BOM Mumbai T2', to: 'DEL Delhi' }));
   assert.equal(leaving.status, 200, JSON.stringify(leaving.error));
   assert.deepEqual([leaving.data.trip.flight.arrivalAirport, leaving.data.trip.flight.arrivalTerminal], ['BOM', 'T2']);
 
-  // Pickup away from the airport: the airport the ticket shows is stored - Navi Mumbai here, not "BOM"
+  // Pickup away from the airport: the Mumbai airport the barcode's flight arrives at is stored - Navi Mumbai here, not "BOM"
   const B = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });
   assert.equal((await B.api('GET', `/trips/${B.id}`)).data.trip.airport, null);
-  const nmi = await verify(B, ticketFor(B, { date, from: 'DEL Delhi', to: 'NMI Navi Mumbai T1' }));
+  const nmi = await verify(B, await ticketFor(B, { date, from: 'DEL Delhi', to: 'NMI Navi Mumbai T1' }));
   assert.equal(nmi.status, 200, JSON.stringify(nmi.error));
   assert.equal(nmi.data.trip.airport, null); // the PICKUP is still not an airport
   assert.equal(nmi.data.trip.flight.arrivalAirport, 'NMI');
@@ -1616,14 +1619,14 @@ test('arrival airport: never a reason to refuse; airport pickups record the pick
 
   // A ticket that doesn't arrive in Mumbai at all: verified, airport left unknown (null, never assumed)
   const E = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });
-  const goa = await verify(E, ticketFor(E, { date, from: 'DEL Delhi', to: 'GOI Goa' }));
+  const goa = await verify(E, await ticketFor(E, { date, from: 'DEL Delhi', to: 'GOI Goa' }));
   assert.equal(goa.status, 200, JSON.stringify(goa.error));
   assert.equal(goa.data.trip.flight.arrivalAirport, null);
 
-  // A ticket that names both airports without a route: verified, airport left unknown (null, not "BOM")
+  // A pass whose PRINT names both Mumbai airports but whose barcode route doesn't: airport left unknown (the print is not read)
   const C = await unverified({ pickupLocation: 'Dadar Railway Station', pickupTerminal: null, destination: 'Colaba' });
-  const bothNamed = T.ticketPdf([...T.ticketLines({ name: C.name, airline: 'Air India', flightNumber: 'AI123', date, from: null, to: null }), 'Mumbai T2 / Navi Mumbai lounge offer']);
-  const both = await verify(C, T.asDocument(bothNamed, 'application/pdf'));
+  const bothNamed = await T.ticketImage([...T.ticketLines({ name: C.name, airline: 'Air India', flightNumber: 'AI123', date, from: null, to: null }), 'Mumbai T2 / Navi Mumbai lounge offer'], { barcodeText: T.bcbpFor({ name: C.name, flightNumber: 'AI123', date, from: 'DEL', to: 'MAA' }) });
+  const both = await verify(C, T.asDocument(bothNamed, 'image/png'));
   assert.equal(both.status, 200, JSON.stringify(both.error));
   assert.equal(both.data.trip.flight.arrivalAirport, null);
 

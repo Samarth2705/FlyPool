@@ -4,11 +4,11 @@
 // (POST /api/trips/:tripId/verification). Only after a successful result can
 // they continue to step 3.
 //
-// Verification is a clearly labelled DEMO: the server reads the document
-// (OCR / PDF text / boarding-pass barcode) and checks it shows the same three
-// details as the trip - the passenger's name, the flight number and the travel
-// date (nothing else is compared) - but no airline service is connected,
-// so it can't prove a ticket is genuine. The document is never stored.
+// Verification is a clearly labelled DEMO: the server finds and decodes the
+// boarding pass's barcode (PDF417, Aztec or QR code) and checks it holds
+// airline boarding-pass data (IATA BCBP). Nothing on the document is compared
+// with the trip, and no airline service is connected, so it can't prove a
+// pass is genuine. The document is never stored.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import AppLayout from '../components/layout/AppLayout';
@@ -62,7 +62,7 @@ function HelpPanel() {
   const needs = [
     'Your flight number, e.g. 6E 2134',
     'The scheduled landing time',
-    'A boarding pass or e-ticket: photo, screenshot or PDF (max 3 MB)',
+    'Your boarding pass with its barcode: photo, screenshot or PDF (max 3 MB)',
   ];
   return (
     <Card>
@@ -80,9 +80,9 @@ function HelpPanel() {
         <p>Your document is checked and then discarded. It is never stored or shown to other travellers.</p>
       </div>
       <p className="mt-4 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
-        <span className="font-semibold">Demo verification:</span> FlyPool reads your ticket and checks that it shows
-        your name, this flight number and your travel date. It can&apos;t tell whether a ticket is genuine -
-        nothing is confirmed with the airline.
+        <span className="font-semibold">Demo verification:</span> FlyPool scans the barcode on your boarding pass
+        (PDF417, Aztec or QR code) and checks that it is an airline boarding-pass barcode. It can&apos;t tell
+        whether a pass is genuine - nothing is confirmed with the airline.
       </p>
     </Card>
   );
@@ -201,7 +201,7 @@ export default function VerifyFlightPage() {
     }
     if (form.airline.trim().length < 2) found.airline = 'Enter your airline.';
     if (!form.scheduledArrivalTime) found.scheduledArrivalTime = 'Choose your scheduled landing time.';
-    if (!ticketFile) found.document = 'Add a photo or file of your boarding pass or e-ticket.';
+    if (!ticketFile) found.document = 'Add a photo or file of your boarding pass.';
     return found;
   }
 
@@ -377,8 +377,8 @@ export default function VerifyFlightPage() {
                 </section>
 
                 <section className="mt-8 border-t border-slate-100 pt-6 dark:border-slate-800">
-                  <SectionHeading number={2} title="Boarding pass or e-ticket">
-                    A clear photo, screenshot or PDF showing your flight number and date.
+                  <SectionHeading number={2} title="Boarding pass">
+                    A photo, screenshot or PDF of your boarding pass with the whole barcode visible.
                   </SectionHeading>
                   <DocumentPicker
                     value={ticketFile}

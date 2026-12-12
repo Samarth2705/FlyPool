@@ -3,9 +3,10 @@
 // Android (see "projects" in package.json).
 //
 // Nothing the server says is mocked: every verification result here is the
-// server's own. The server READS the document (OCR, PDF text, barcodes) and
-// checks it against the trip, so each test uploads a ticket generated for its
-// own trip (test/tickets.js) - or deliberately one that doesn't match. Only the phone's native modules are stand-ins
+// server's own. The server finds the document's barcode and checks it is an
+// airline boarding pass (IATA BCBP) - nothing on it is compared with the trip -
+// so each test uploads a synthetic boarding pass (test/tickets.js), or
+// deliberately a document without one. Only the phone's native modules are stand-ins
 // (file picker, camera, image encoder - see test/setup.js).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import { screen, within } from 'expo-router/testing-library';
 import api from '../src/api/client';
 import { addDays, todayInMumbai } from '../src/shared/dates';
 import { act, launchApp, press, signedInUser, typeInto, waitFor } from './helpers';
-import { testImage, ticketImage, ticketLines, ticketPdf } from './tickets';
+import { boardingPassPdf, testImage, ticketImage, ticketLines, ticketPdf } from './tickets';
 
 const network = globalThis.network;
 const device = globalThis.device;
@@ -24,9 +25,9 @@ const AIRPORT = 'Chhatrapati Shivaji Maharaj International Airport, Mumbai';
 const fixture = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', name));
 // A screenshot of something else entirely (the React Native developer menu)
 const RANDOM_JPG = fixture('random-screenshot.jpg');
-// Tickets for a trip: the passenger's name ("Asha Verma"), the flight, the trip's date
-const pdfFor = (trip, flight = {}) => ticketPdf(ticketLines({ date: trip.travelDate, ...flight }));
-const imageFor = (trip, flight = {}, format = 'png') => ticketImage({ date: trip.travelDate, ...flight }, format);
+// Boarding passes (with a boarding-pass barcode) for a trip: "Asha Verma", the flight, the trip's date
+const pdfFor = (trip, flight = {}) => boardingPassPdf({ date: trip.travelDate, ...flight });
+const imageFor = (trip, flight = {}, format = 'png', barcodeFormat = 'PDF417') => ticketImage({ date: trip.travelDate, ...flight }, format, barcodeFormat);
 
 const auth = (user) => ({ headers: { Authorization: `Bearer ${user.token}` } });
 const verifyButton = () => screen.getByTestId('verify');
@@ -139,14 +140,14 @@ test("someone else's trip is not found", async () => {
 
 // ---- 3, 4, 10, 11, 12: uploads and a successful verification --------------
 
-test('PDF e-ticket: picked, shown, sent with the trip id and token, trip verified in the database', async () => {
+test('PDF boarding pass: picked, shown, sent with the trip id and token, trip verified in the database', async () => {
   const { user, trip } = await openVerify();
   const PDF = pdfFor(trip);
   const uri = await uploadFile('e-ticket.pdf', PDF, 'application/pdf');
 
   expect(await screen.findByTestId('ticket-pdf')).toBeTruthy();
   expect(screen.getByTestId('ticket-name')).toHaveTextContent('e-ticket.pdf');
-  expect(screen.getByTestId('ticket-info')).toHaveTextContent('PDF · 1 KB');
+  expect(screen.getByTestId('ticket-info')).toHaveTextContent(`PDF · ${Math.max(1, Math.round(PDF.length / 1024))} KB`);
   expect(device.documentPicker.calls[0]).toMatchObject({
     type: expect.arrayContaining(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']),
     copyToCacheDirectory: true,
@@ -174,10 +175,11 @@ test('PDF e-ticket: picked, shown, sent with the trip id and token, trip verifie
   expect(saved.status).toBe('flight_verified');
   expect(saved.flight).toMatchObject({ airline: 'IndiGo', flightNumber: '6E2134', scheduledArrivalTime: '18:30', arrivalAirport: 'BOM', arrivalTerminal: 'T2' });
   expect(saved.verification).toMatchObject({ status: 'verified', method: 'demo', document: { kind: 'pdf', sizeBytes: PDF.length } });
-  // What the server read from it - facts only, not the text or the name
-  expect(saved.verification.extraction).toMatchObject({ status: 'read', source: 'pdf_text', flightNumbers: ['6E2134'], nameMatched: true, airportFound: true });
-  expect(saved.verification.extraction.dates).toContain(trip.travelDate);
+  // What the server read from it - flight facts only, never the barcode, the name or the booking reference
+  expect(saved.verification.extraction).toMatchObject({ status: 'read', source: 'pdf_barcode', boardingPassBarcode: true, barcodeFormat: 'PDF417', barcodeLegs: 1 });
   expect(JSON.stringify(saved)).not.toContain('ASHA VERMA');
+  expect(JSON.stringify(saved)).not.toContain('VERMA/ASHA');
+  expect(JSON.stringify(saved)).not.toContain('X7K2QZ');
   expect(JSON.stringify(saved)).not.toContain(PDF.toString('base64').slice(0, 40)); // the document itself isn't stored
 
   // The result screen shows what the server saved - and doesn't overclaim
@@ -187,9 +189,9 @@ test('PDF e-ticket: picked, shown, sent with the trip id and token, trip verifie
   expect(device.files.exists(uri)).toBe(false); // temporary copy deleted
 });
 
-test('JPG boarding pass: preview shown, sent unchanged', async () => {
+test('JPG boarding pass (Aztec code): preview shown, sent unchanged', async () => {
   const { user, trip } = await openVerify();
-  const JPG = imageFor(trip, { airline: 'Air India', flightNumber: 'AI 101' }, 'jpeg');
+  const JPG = imageFor(trip, { airline: 'Air India', flightNumber: 'AI 101' }, 'jpeg', 'Aztec');
   const uri = await uploadFile('boarding-pass.jpg', JPG, 'image/jpeg');
   const preview = await screen.findByTestId('ticket-preview');
   expect(preview.props.source).toEqual({ uri });
@@ -201,19 +203,21 @@ test('JPG boarding pass: preview shown, sent unchanged', async () => {
   expect(sentDocument(trip)).toEqual({ mimeType: 'image/jpeg', dataBase64: JPG.toString('base64') });
   const saved = (await serverTrip(user, trip)).verification;
   expect(saved.document).toMatchObject({ kind: 'image', sizeBytes: JPG.length });
-  expect(saved.extraction).toMatchObject({ status: 'read', source: 'ocr', flightMatched: true }); // read with OCR
+  expect(saved.extraction).toMatchObject({ status: 'read', source: 'barcode', boardingPassBarcode: true, barcodeFormat: 'Aztec' });
   expect(result.getByText('Photo checked, not stored')).toBeTruthy();
 });
 
-test('PNG screenshot: sent as PNG', async () => {
+test('PNG screenshot (QR code): sent as PNG', async () => {
   const { user, trip } = await openVerify();
-  const PNG = imageFor(trip, { airline: 'Akasa Air', flightNumber: 'QP 1402' });
+  const PNG = imageFor(trip, { airline: 'Akasa Air', flightNumber: 'QP 1402' }, 'png', 'QRCode');
   await uploadFile('Screenshot 2026-11-06.png', PNG, 'image/png');
   expect(await screen.findByTestId('ticket-preview')).toBeTruthy();
   await enterFlight('QP 1402');
   await verifyAndExpectSuccess(trip);
   expect(sentDocument(trip)).toEqual({ mimeType: 'image/png', dataBase64: PNG.toString('base64') });
-  expect((await serverTrip(user, trip)).status).toBe('flight_verified');
+  const saved = await serverTrip(user, trip);
+  expect(saved.status).toBe('flight_verified');
+  expect(saved.verification.extraction.barcodeFormat).toBe('QRCode');
 });
 
 test('a file with no type is recognised by its extension', async () => {
@@ -230,8 +234,9 @@ test('a file with no type is recognised by its extension', async () => {
 test('camera: asks permission, takes the photo, and it verifies', async () => {
   const { user, trip } = await openVerify();
   device.camera.onRequest = { granted: true, canAskAgain: true, status: 'granted' };
-  // A phone photo of a printed ticket: grain, blur, the table around it
-  const JPG = testImage({ kind: 'phonePhoto', lines: ticketLines({ date: trip.travelDate, airline: 'SpiceJet', flightNumber: 'SG 8152' }) });
+  // A phone photo of a printed boarding pass: grain, blur, the table around it
+  const details = { date: trip.travelDate, airline: 'SpiceJet', flightNumber: 'SG 8152' };
+  const JPG = testImage({ kind: 'phonePhoto', lines: ticketLines(details), barcodeFor: { name: 'Asha Verma', ...details } });
   const uri = device.files.inCache('photo-1.jpg', JPG);
   device.camera.answer = { uri, width: 1200, height: 900, fileName: 'photo-1.jpg', mimeType: 'image/jpeg', fileSize: JPG.length };
 
@@ -351,7 +356,7 @@ test('an iPhone HEIC photo is converted to JPEG', async () => {
   expect(sentDocument(trip).mimeType).toBe('image/jpeg');
 });
 
-// ---- Phase 15: the document must really be a matching ticket -------------------
+// ---- the document must hold a boarding-pass barcode ---------------------------
 
 test('a random screenshot is refused: the server’s reason is shown and the trip stays unverified', async () => {
   const { user, trip } = await openVerify();
@@ -360,8 +365,8 @@ test('a random screenshot is refused: the server’s reason is shown and the tri
   await press(verifyButton());
 
   expect(await screen.findByText('Your flight couldn’t be verified')).toBeTruthy();
-  // None of the three details (name, flight number, date) can be read: asked for a clearer ticket
-  expect(screen.getByText(/couldn’t find a flight number on your document\. Upload a clearer photo, screenshot or PDF/)).toBeTruthy();
+  // No barcode: asked for the boarding pass
+  expect(screen.getByText(/couldn’t find a boarding-pass barcode \(PDF417, Aztec or QR code\) on your document\. Upload your boarding pass/)).toBeTruthy();
   expect(screen.queryByText('Flight verified successfully.')).toBeNull();
   expect(screen).toHavePathname(`/trip/${trip.id}/verify`);
   const saved = await serverTrip(user, trip);
@@ -378,18 +383,17 @@ test('a completely black photo is refused as blank', async () => {
   expect((await serverTrip(user, trip)).status).toBe('awaiting_verification');
 });
 
-test('a ticket for another flight or another day is refused, with what the ticket shows', async () => {
+test('an e-ticket without a barcode, or a QR code that is not a boarding pass, is refused with the reason', async () => {
   const { user, trip } = await openVerify();
-  await uploadFile('e-ticket.pdf', pdfFor(trip, { flightNumber: '6E 5321' }), 'application/pdf');
+  await uploadFile('e-ticket.pdf', ticketPdf(ticketLines({ date: trip.travelDate })), 'application/pdf');
   await enterFlight('6E 2134');
   await press(verifyButton());
-  expect(await screen.findByText(/Your document shows flight 6E 5321, not 6E 2134/)).toBeTruthy();
+  expect(await screen.findByText(/couldn’t find a boarding-pass barcode/)).toBeTruthy();
 
-  const [y, m, d] = trip.travelDate.split('-').map(Number);
-  const otherDay = new Date(Date.UTC(y, m - 1, d + 5)).toISOString().slice(0, 10);
-  await uploadFile('e-ticket.pdf', ticketPdf(ticketLines({ date: otherDay })), 'application/pdf');
+  const qr = testImage({ kind: 'ticket', lines: ticketLines({ date: trip.travelDate }), barcodeText: 'https://example.com/boarding-pass', barcodeFormat: 'QRCode' });
+  await uploadFile('screenshot.png', qr, 'image/png');
   await press(verifyButton());
-  expect(await screen.findByText(/but your trip is on/)).toBeTruthy();
+  expect(await screen.findByText(/isn’t an airline boarding-pass barcode/)).toBeTruthy();
   expect((await serverTrip(user, trip)).status).toBe('awaiting_verification');
 });
 
@@ -487,19 +491,19 @@ test('missing details are listed and nothing is sent', async () => {
   await press(verifyButton());
   expect(screen.getByText('Enter a flight number like 6E 2134 or AI 101 (airline code + up to 4 digits).')).toBeTruthy();
   expect(screen.getByText('Enter your airline.')).toBeTruthy();
-  expect(screen.getByText('Add a photo or file of your boarding pass or e-ticket.')).toBeTruthy();
+  expect(screen.getByText('Add a photo or file of your boarding pass.')).toBeTruthy();
   expect(network.requests.filter((r) => r.method !== 'GET')).toEqual([]);
   expect(screen).toHavePathname(`/trip/${trip.id}/verify`);
 });
 
-test('a failed check shows the server’s message; fixing it and retrying works', async () => {
+test('a failed check shows the server’s message; uploading the boarding pass and retrying works', async () => {
   const { user, trip } = await openVerify();
-  await uploadFile('e-ticket.pdf', pdfFor(trip), 'application/pdf');
-  await enterFlight('6E 2135'); // the ticket shows 6E 2134
+  await uploadFile('e-ticket.pdf', ticketPdf(ticketLines({ date: trip.travelDate })), 'application/pdf'); // no barcode
+  await enterFlight('6E 2134');
 
   await press(verifyButton());
   expect(await screen.findByText('Your flight couldn’t be verified')).toBeTruthy();
-  expect(screen.getByText(/Your document shows flight 6E 2134, not 6E 2135\. Check the flight number\./)).toBeTruthy();
+  expect(screen.getByText(/couldn’t find a boarding-pass barcode/)).toBeTruthy();
   expect(screen.queryByText('Flight verified successfully.')).toBeNull();
   expect(screen).toHavePathname(`/trip/${trip.id}/verify`);
   const failed = await serverTrip(user, trip);
@@ -507,22 +511,24 @@ test('a failed check shows the server’s message; fixing it and retrying works'
   expect(failed.verification.status).toBe('failed');
   expect(screen.getByTestId('ticket-selected')).toBeTruthy(); // the document is still here
 
-  await enterFlight('6E 2134');
+  await uploadFile('boarding-pass.pdf', pdfFor(trip), 'application/pdf'); // Replace
   expect(verifyButton()).toHaveTextContent('Try again');
   await verifyAndExpectSuccess(trip);
   expect(verificationPosts(trip)).toHaveLength(2);
 });
 
-test('only name, flight number and date are compared: a different airline name typed still verifies', async () => {
+test('nothing on the pass is compared: another flight in the barcode, or another airline name typed, still verifies', async () => {
   const { user, trip } = await openVerify();
-  await uploadFile('e-ticket.pdf', pdfFor(trip), 'application/pdf');
+  await uploadFile('e-ticket.pdf', pdfFor(trip, { flightNumber: '6E 5321' }), 'application/pdf');
   await enterFlight('6E 2134');
-  await typeInto(screen.getByTestId('airline'), 'Air India'); // not the 6E airline - no longer a reason to refuse
+  await typeInto(screen.getByTestId('airline'), 'Air India'); // not the 6E airline - not a reason to refuse
   await verifyAndExpectSuccess(trip);
-  expect((await serverTrip(user, trip)).flight.airline).toBe('IndiGo'); // the flight code decides
+  const saved = await serverTrip(user, trip);
+  expect(saved.flight).toMatchObject({ airline: 'IndiGo', flightNumber: '6E2134' }); // as typed; the code decides the airline
+  expect(saved.verification.extraction.details.flightNumber).toBe('6E5321'); // the barcode's, only recorded
 });
 
-test('an airline code FlyPool doesn’t list is still checked against the ticket', async () => {
+test('an airline code FlyPool doesn’t list is accepted with a boarding pass', async () => {
   const { trip } = await openVerify();
   await uploadFile('e-ticket.pdf', pdfFor(trip, { airline: 'Zed Air', flightNumber: 'ZZ 123' }), 'application/pdf');
   await enterFlight('ZZ 123');
